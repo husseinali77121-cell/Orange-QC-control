@@ -27,7 +27,24 @@ deployed on Streamlit Community Cloud.
 
 ---
 
-## 0. Changelog — v1.1 (post-review fixes)
+## 0. Changelog — v1.2 (Sigma-metrics, EWMA/CUSUM, monthly report)
+
+| Area | What's new |
+|---|---|
+| Quality goals | **Test Setup → 🎯 Quality goals**: TEa per test (as "X% or Y units, whichever is greater"), its source, and an optional EQA/peer bias. CLIA acceptance limits (in force since July 2024) are suggested automatically from the test name — always check the unit. Urea: the CLIA limit is for BUN; a note explains the conversion. |
+| Sigma-metrics | `core/sigma.py`: Sigma = (TEa% − \|Bias%\|) / CV%, using the current lot only. CV falls back to the configured Mean/SD when there are fewer than 3 results; under 20 results the value is marked preliminary. Advisory Westgard Sigma Rules (6σ → 1-3s … <3σ → full multirule / fix the method). |
+| Trend monitors | `core/trend_monitor.py`: EWMA (λ=0.2, L=3) and two-sided CUSUM (k=0.5, h=4) on lot-safe Z-scores — catches small persistent shifts (~1 SD) earlier than the Westgard rules, which matters when a test gets a control only once a month. |
+| New page | **6 · Sigma & Trends**: one table for all tests/levels (Sigma, suggested rules, trend status) plus EWMA/CUSUM charts per level. |
+| Reports | **Monthly report (all tests)**: landscape PDF for one branch and month — runs/rejects/warnings for the month, Sigma over a longer window (default 6 months), trend status, active tests with no QC that month, an "Actions needed" list, trend charts for Alert/Watch levels, and Shift Manager / C.O.O sign-off. The single test/level report is unchanged. |
+| Housekeeping | Page files renamed to plain ASCII names (`1_Test_Setup.py` …). The old names had been garbled by a zip/encoding round-trip, so the sidebar showed broken characters. |
+
+**Still advisory, by design:** Sigma rule suggestions and EWMA/CUSUM signals never change the accept/reject verdict that QC Entry saves. Applying Sigma-based rules per test inside the Westgard engine is a QA decision that needs the director's sign-off first.
+
+**Tested here:** 56 new unit tests (sigma, trend monitors, summary builder) on top of the existing 29 — 85 total, all passing. The EWMA/CUSUM Matplotlib chart was rendered and checked. Streamlit, Plotly and fpdf2 weren't installable in this sandbox, so the new page and the monthly PDF are compile-checked only. Run one monthly report locally before relying on it.
+
+**Note:** `assets/fonts/` (DejaVu Sans) is mentioned below but isn't in the repo, so PDFs currently fall back to the core font + sanitizer. Add the two TTF files to get full Unicode output.
+
+## 0b. Changelog — v1.1 (post-review fixes)
 
 A full code review found several real bugs in v1.0. All of the following
 are fixed and covered by tests where the sandbox allowed it (no network
