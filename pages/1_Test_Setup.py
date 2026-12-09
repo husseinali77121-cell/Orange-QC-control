@@ -27,6 +27,7 @@ import streamlit as st
 
 from core import auth, data_manager
 from core.models import TestDefinition, ControlLevel, LevelVersion
+from core.sigma import suggest_clia_tea
 
 st.set_page_config(page_title="Test Setup — Orange Lab QC", page_icon="⚙️", layout="wide")
 
@@ -42,7 +43,9 @@ st.caption("Define analytes and control levels for the BIOBASE BK-280.")
 
 defs = data_manager.load_test_definitions().get("tests", {})
 
-tab_new, tab_edit, tab_lot = st.tabs(["➕ New test", "✏️ View / edit tests", "🧪 New lot for existing level"])
+tab_new, tab_edit, tab_lot, tab_goals = st.tabs(
+    ["➕ New test", "✏️ View / edit tests", "🧪 New lot for existing level", "🎯 Quality goals (TEa / Bias)"]
+)
 
 # ---------------------------------------------------------------------------
 # New test
@@ -191,4 +194,71 @@ with tab_lot:
                     td.to_dict(), commit_message=f"New lot for {td.test_name}/{level_id}: {lot}"
                 )
                 st.success(f"New lot `{lot}` added for {td.levels[level_id].control_name}, effective {eff}.")
+                st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# Quality goals for Sigma-metrics (TEa + EQA/peer bias)
+# ---------------------------------------------------------------------------
+with tab_goals:
+    if not defs:
+        st.info("No tests configured yet.")
+    else:
+        st.subheader("Quality goals per test")
+        st.caption(
+            "Used by the **Sigma & Trends** page and the monthly report: "
+            "Sigma = (TEa% − |Bias%|) / CV%. TEa can be 'X% or Y units, whichever is greater' "
+            "(the CLIA format). Bias is best taken from EQA / peer-group results; leave it empty "
+            "to estimate it from the control's target mean."
+        )
+        g_test_id = st.selectbox("Test", list(defs.keys()), format_func=lambda k: defs[k]["test_name"],
+                                 key="goals_test")
+        gtd = TestDefinition.from_dict(defs[g_test_id])
+        sug = suggest_clia_tea(gtd.test_name)
+        if sug:
+            pct_txt = f"±{sug['pct']:g}%" if sug.get("pct") else ""
+            abs_txt = f"±{sug['abs_value']:g} {sug['abs_unit']}" if sug.get("abs_value") else ""
+            both = " or ".join(x for x in (pct_txt, abs_txt) if x)
+            st.info(
+                f"💡 CLIA acceptance limit (in force since July 2024) for **{sug['label']}**: "
+                f"{both}{' (whichever is greater)' if pct_txt and abs_txt else ''}. "
+                f"Check the unit matches **{gtd.unit or 'your unit'}** before using it."
+                + (f"\n\n⚠️ {sug['note']}" if sug.get("note") else "")
+            )
+        else:
+            st.caption("No CLIA suggestion for this test name — enter TEa from your chosen source "
+                       "(e.g. EFLM biological variation, RCPA, manufacturer claim).")
+
+        with st.form("goals_form"):
+            c1, c2, c3 = st.columns(3)
+            tea_pct = c1.number_input("TEa (%)", min_value=0.0, step=0.5, format="%.2f",
+                                      value=float(gtd.tea_percent if gtd.tea_percent is not None
+                                                  else (sug.get("pct") or 0.0) if sug else 0.0))
+            tea_abs = c2.number_input(f"TEa absolute ({gtd.unit or 'test unit'}) — optional",
+                                      min_value=0.0, step=0.1, format="%.3f",
+                                      value=float(gtd.tea_abs if gtd.tea_abs is not None else 0.0))
+            tea_src = c3.text_input("TEa source", value=gtd.tea_source or ("CLIA 2024" if sug else ""))
+            c4, c5 = st.columns(2)
+            use_bias = c4.checkbox("I have an EQA / peer bias for this test",
+                                   value=gtd.bias_percent is not None)
+            bias = c4.number_input("Bias (%) — signed, e.g. -2.5", step=0.1, format="%.2f",
+                                   value=float(gtd.bias_percent or 0.0))
+            bias_src = c5.text_input("Bias source (e.g. 'EQA Oct 2026', 'Peer group')",
+                                     value=gtd.bias_source)
+            save_goals = st.form_submit_button("Save quality goals")
+
+        if save_goals:
+            if tea_pct <= 0 and tea_abs <= 0:
+                st.error("Enter a TEa % or an absolute TEa (or both).")
+            else:
+                gtd.tea_percent = tea_pct if tea_pct > 0 else None
+                gtd.tea_abs = tea_abs if tea_abs > 0 else None
+                gtd.tea_source = tea_src.strip()
+                gtd.bias_percent = float(bias) if use_bias else None
+                gtd.bias_source = bias_src.strip() if use_bias else ""
+                gtd.updated_at = dt.datetime.now().isoformat()
+                data_manager.save_test_definition(
+                    gtd.to_dict(), commit_message=f"Quality goals for {gtd.test_name}"
+                )
+                st.success(f"Saved quality goals for **{gtd.test_name}**.")
                 st.rerun()

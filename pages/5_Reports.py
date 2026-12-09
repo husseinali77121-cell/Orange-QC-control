@@ -25,7 +25,8 @@ from core import auth, data_manager
 from core.models import TestDefinition
 from core.westgard_engine import rule_display_name
 from core.charts import build_lj_matplotlib, build_lj_matplotlib_zscore
-from core.pdf_report import generate_qc_summary_pdf
+from core.pdf_report import generate_qc_summary_pdf, generate_monthly_qc_pdf
+from core.quality_summary import build_level_summaries
 from core.text_sanitize import has_non_latin_text
 
 st.set_page_config(page_title="Reports — Orange Lab QC", page_icon="🖨️", layout="wide")
@@ -40,6 +41,88 @@ defs = data_manager.load_test_definitions().get("tests", {})
 if not defs:
     st.info("No tests configured yet.")
     st.stop()
+
+report_type = st.radio("Report type", ["Monthly report (all tests)", "Single test / level"],
+                       horizontal=True)
+
+# ---------------------------------------------------------------------------
+# Monthly report — every test/level for one branch and one month
+# ---------------------------------------------------------------------------
+if report_type.startswith("Monthly"):
+    today = dt.date.today()
+    first_this_month = today.replace(day=1)
+    last_month = (first_this_month - dt.timedelta(days=1)).replace(day=1)
+    month_options = [first_this_month]
+    d = last_month
+    for _ in range(11):
+        month_options.append(d)
+        d = (d - dt.timedelta(days=1)).replace(day=1)
+
+    m1, m2 = st.columns(2)
+    month_start = m1.selectbox("Month", month_options, index=1,
+                               format_func=lambda x: x.strftime("%B %Y"))
+    m_branch = m2.selectbox("Branch", auth.get_branches(), key="monthly_branch")
+    m3, m4 = st.columns(2)
+    sigma_months = m3.slider("CV / bias / Sigma window (months, ending with this month)", 1, 12, 6,
+                             help="With one control a month, a single month is too few points. "
+                                  "6–12 months gives a more reliable Sigma.")
+    trend_months = m4.slider("Trend (EWMA/CUSUM) history (months)", 3, 24, 12)
+    s1, s2 = st.columns(2)
+    signer_1 = s1.text_input("Prepared by — title", value="Shift Manager")
+    signer_2 = s2.text_input("Approved by", value="C.O.O — Dr. Hussein Ali")
+    m_lab_name = st.text_input("Lab name on report header", value="Orange Lab", key="monthly_lab")
+    include_charts = st.checkbox("Add EWMA/CUSUM charts for levels on Alert or Watch", value=True)
+
+    if has_non_latin_text(signer_1, signer_2, m_lab_name, auth.current_operator()):
+        st.info("ℹ️ Arabic text isn't supported by the PDF font yet — it will show as "
+                "[non-Latin text]. Use Latin spelling for names on the report.")
+
+    if st.button("📄 Generate monthly PDF", type="primary"):
+        month_key = month_start.strftime("%Y-%m")
+        anchor = month_start.isoformat()
+        month_recs = [r for r in data_manager.load_qc_records(month_key)]
+        sigma_recs = data_manager.load_qc_records_range(data_manager.last_n_months(sigma_months, anchor))
+        trend_recs = data_manager.load_qc_records_range(data_manager.last_n_months(trend_months, anchor))
+
+        rows = build_level_summaries(defs, month_recs, branch=m_branch,
+                                     trend_records=trend_recs, sigma_records=sigma_recs)
+        if not rows:
+            st.warning("No QC results found for this branch in the selected windows.")
+            st.stop()
+
+        ran = {r.test_id for r in rows if r.n_runs > 0}
+        without_qc = sorted(
+            t["test_name"] for tid, t in defs.items() if t.get("active", True) and tid not in ran
+        )
+
+        charts = {}
+        if include_charts:
+            from core.trend_charts import build_trend_matplotlib
+            for r in rows:
+                if r.trend.status in ("alert", "watch") and r.trend.ewma is not None:
+                    label = f"{r.test_name} — {r.control_name}"
+                    charts[label] = build_trend_matplotlib(r.trend, r.dates, title=label)
+
+        pdf_bytes = generate_monthly_qc_pdf(
+            lab_name=m_lab_name, branch=m_branch,
+            month_label=month_start.strftime("%B %Y"),
+            sigma_window_label=f"the last {sigma_months} month(s)",
+            summaries=rows, tests_without_qc=without_qc, trend_charts=charts,
+            prepared_by=auth.current_operator(),
+            signer_1_title=signer_1, signer_2_title=signer_2,
+        )
+        st.success(f"Monthly report ready — {sum(r.n_runs for r in rows)} runs, "
+                   f"{len(rows)} control levels.")
+        st.download_button(
+            "⬇️ Download monthly PDF", data=pdf_bytes,
+            file_name=f"OrangeLab_QC_Monthly_{m_branch}_{month_key}.pdf".replace(" ", "_"),
+            mime="application/pdf",
+        )
+    st.stop()
+
+# ---------------------------------------------------------------------------
+# Single test / level report (original report)
+# ---------------------------------------------------------------------------
 
 c1, c2 = st.columns(2)
 test_id = c1.selectbox("Test", list(defs.keys()), format_func=lambda k: defs[k]["test_name"])

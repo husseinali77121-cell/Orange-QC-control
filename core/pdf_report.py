@@ -65,10 +65,12 @@ STATUS_RGB = {
 
 
 class QCReportPDF(FPDF):
-    def __init__(self, lab_name: str, branch: str):
-        super().__init__(orientation="P", unit="mm", format="A4")
+    def __init__(self, lab_name: str, branch: str, orientation: str = "P",
+                 subtitle: str = "QC / Westgard Summary Report"):
+        super().__init__(orientation=orientation, unit="mm", format="A4")
         self.lab_name = lab_name
         self.branch = branch
+        self.subtitle = subtitle
         self.set_auto_page_break(auto=True, margin=18)
 
         self.unicode_font_available = False
@@ -102,11 +104,11 @@ class QCReportPDF(FPDF):
         self.cell(0, 7, self.safe(self.lab_name), ln=1)
         self.set_x(45 if os.path.exists(ASSET_LOGO_PATH) else 10)
         self.sfont("", 9)
-        self.cell(0, 5, self.safe(f"QC / Westgard Summary Report — Branch: {self.branch}"), ln=1)
+        self.cell(0, 5, self.safe(f"{self.subtitle} — Branch: {self.branch}"), ln=1)
         self.set_y(max(self.get_y(), y0 + 24))
         self.set_draw_color(230, 126, 34)
         self.set_line_width(0.6)
-        self.line(10, self.get_y(), 200, self.get_y())
+        self.line(10, self.get_y(), self.w - 10, self.get_y())
         self.ln(4)
 
     def footer(self):
@@ -255,5 +257,201 @@ def generate_qc_summary_pdf(
     pdf.cell(90, 5, "Signature / Date")
     pdf.set_xy(110, y + 15)
     pdf.cell(90, 5, "Signature / Date (Laboratory Director)")
+
+    return bytes(pdf.output())
+
+
+# ---------------------------------------------------------------------------
+# Monthly QC report (all tests, one branch, one month)
+# ---------------------------------------------------------------------------
+
+TREND_LABEL = {"ok": "OK", "watch": "Watch", "alert": "ALERT", "insufficient": "< 5 pts"}
+TREND_RGB = {"ok": (46, 125, 50), "watch": (249, 168, 37), "alert": (198, 40, 40),
+             "insufficient": (120, 120, 120)}
+
+
+def _fmt(x, nd=2):
+    return "-" if x is None else f"{x:.{nd}f}"
+
+
+def _sigma_rgb(sig):
+    if sig is None:
+        return (120, 120, 120)
+    if sig >= 4:
+        return (46, 125, 50)
+    if sig >= 3:
+        return (249, 168, 37)
+    return (198, 40, 40)
+
+
+def generate_monthly_qc_pdf(
+    lab_name: str,
+    branch: str,
+    month_label: str,
+    sigma_window_label: str,
+    summaries: list,
+    tests_without_qc: List[str],
+    trend_charts: Dict[str, bytes],
+    prepared_by: str,
+    signer_1_title: str,
+    signer_2_title: str,
+) -> bytes:
+    """
+    summaries : list of core.quality_summary.LevelSummary
+    trend_charts : {"Test — Level": png_bytes} for the levels to chart
+                   (normally only those with a trend alert/watch).
+    Counts/verdicts come from the saved records via LevelSummary; this
+    function only prints them.
+    """
+    pdf = QCReportPDF(lab_name=lab_name, branch=branch, orientation="L",
+                      subtitle=f"Monthly QC Report — {month_label}")
+    pdf.add_page()
+    page_w = pdf.w - 20
+
+    n_levels = len([s for s in summaries if s.n_runs > 0])
+    n_runs = sum(s.n_runs for s in summaries)
+    n_rej = sum(s.n_reject for s in summaries)
+    n_alert = sum(1 for s in summaries if s.trend.status == "alert")
+    n_low_sigma = sum(1 for s in summaries if s.sigma.sigma is not None and s.sigma.sigma < 3)
+
+    _section_title(pdf, "Month at a glance")
+    pdf.sfont("", 9.5)
+    pdf.multi_cell(0, 5.5, pdf.safe(
+        f"Control levels run this month: {n_levels}    |    QC runs: {n_runs}    |    "
+        f"Rejected runs: {n_rej}    |    Trend alerts (EWMA/CUSUM): {n_alert}    |    "
+        f"Levels below 3 sigma: {n_low_sigma}"
+    ))
+    pdf.set_x(10)
+    pdf.sfont("", 8)
+    pdf.set_text_color(90, 90, 90)
+    pdf.multi_cell(0, 4.5, pdf.safe(
+        f"Runs/rejects/warnings = this month. CV, bias and Sigma = current lot over "
+        f"{sigma_window_label}. Sigma = (TEa% - |Bias%|) / CV%. "
+        "Trend = EWMA (lambda 0.2, L 3) and CUSUM (k 0.5, h 4) on lot-safe Z-scores. "
+        "A '*' after CV means too few results, so the configured SD was used."
+    ))
+    pdf.set_text_color(0, 0, 0)
+    pdf.set_x(10)
+    pdf.ln(2)
+
+    _section_title(pdf, "Results by test and control level")
+    headers = ["Test", "Level", "Lot", "Runs", "Rej", "Warn", "N(lot)", "Mean", "CV%",
+               "Bias%", "TEa%", "Sigma", "Quality / suggested rules", "Trend"]
+    raw_w = [30, 24, 18, 11, 10, 11, 13, 17, 15, 16, 13, 13, 66, 20]
+    scale = page_w / sum(raw_w)
+    widths = [w * scale for w in raw_w]
+
+    def _header():
+        pdf.sfont("B", 7.5)
+        pdf.set_fill_color(245, 245, 245)
+        for h, w in zip(headers, widths):
+            pdf.cell(w, 6, pdf.safe(h), border=1, fill=True, align="C")
+        pdf.ln()
+
+    _header()
+    pdf.sfont("", 7.5)
+    for s in summaries:
+        sg = s.sigma
+        rec = sg.recommendation
+        quality = f"{rec.label}: {rec.rules}" if rec else ("No TEa set" if sg.tea_used is None else "-")
+        row = [
+            s.test_name, s.control_name, s.lot_number or "-", str(s.n_runs), str(s.n_reject),
+            str(s.n_warning), str(sg.n), _fmt(sg.observed_mean),
+            _fmt(sg.cv_used) + ("*" if sg.cv_source == "configured" else ""),
+            _fmt(sg.bias_used), _fmt(sg.tea_used, 1), _fmt(sg.sigma, 1), quality,
+            TREND_LABEL.get(s.trend.status, s.trend.status),
+        ]
+        if pdf.get_y() > pdf.h - 25:
+            pdf.add_page()
+            _header()
+            pdf.sfont("", 7.5)
+        for i, (val, w) in enumerate(zip(row, widths)):
+            if i == 4 and s.n_reject:
+                pdf.set_text_color(198, 40, 40)
+            elif i == 11:
+                pdf.set_text_color(*_sigma_rgb(sg.sigma))
+            elif i == 13:
+                pdf.set_text_color(*TREND_RGB.get(s.trend.status, (0, 0, 0)))
+            text = pdf.safe(val)
+            # keep long cells on one line
+            while pdf.get_string_width(text) > w - 1.5 and len(text) > 3:
+                text = text[:-2] + "…" if pdf.unicode_font_available else text[:-4] + "..."
+            pdf.cell(w, 5.5, text, border=1, align="L" if i in (0, 1, 12) else "C")
+            pdf.set_text_color(0, 0, 0)
+        pdf.ln()
+
+    if tests_without_qc:
+        pdf.ln(3)
+        _section_title(pdf, "Active tests with NO QC recorded this month")
+        pdf.sfont("", 9)
+        pdf.multi_cell(0, 5, pdf.safe(", ".join(tests_without_qc)))
+        pdf.set_x(10)
+
+    actions = []
+    for s in summaries:
+        name = f"{s.test_name} ({s.control_name})"
+        if s.n_reject:
+            actions.append(f"{name}: {s.n_reject} rejected run(s) this month — confirm each has a "
+                           "closed investigation (root cause, corrective action, repeat QC).")
+        if s.trend.status == "alert":
+            actions.append(f"{name}: {s.trend.message}")
+        elif s.trend.status == "watch":
+            actions.append(f"{name}: trend WATCH — {' '.join(s.trend.notes) or s.trend.message}")
+        if s.sigma.sigma is not None and s.sigma.sigma < 3 and s.sigma.recommendation:
+            actions.append(f"{name}: Sigma {s.sigma.sigma:.1f} — {s.sigma.recommendation.advice}")
+    pdf.ln(3)
+    _section_title(pdf, "Actions needed")
+    pdf.sfont("", 9)
+    if actions:
+        for a in actions:
+            if pdf.get_y() > pdf.h - 25:
+                pdf.add_page()
+                pdf.sfont("", 9)
+            pdf.set_x(10)
+            pdf.multi_cell(0, 5, pdf.safe(f"- {a}"))
+    else:
+        pdf.multi_cell(0, 5, pdf.safe("None — no rejects, trend alerts or low-sigma tests this month."))
+    pdf.set_x(10)
+    pdf.sfont("", 7.5)
+    pdf.set_text_color(90, 90, 90)
+    pdf.multi_cell(0, 4.5, pdf.safe(
+        "Sigma-based rule suggestions and EWMA/CUSUM signals are advisory. They do not change "
+        "the accept/reject decision saved at QC entry. Changing the QC rules for a test needs "
+        "the laboratory director's approval."
+    ))
+    pdf.set_text_color(0, 0, 0)
+    pdf.set_x(10)
+
+    for label, png in trend_charts.items():
+        if not png:
+            continue
+        pdf.add_page()
+        _section_title(pdf, f"Trend chart — {label}")
+        tmp = "/tmp/_trend_chart_tmp.png"
+        with open(tmp, "wb") as f:
+            f.write(png)
+        pdf.image(tmp, x=10, w=min(page_w, 230))
+
+    # sign-off
+    if pdf.get_y() > pdf.h - 45:
+        pdf.add_page()
+    pdf.ln(8)
+    _section_title(pdf, "Sign-off")
+    y = pdf.get_y()
+    half = page_w / 2
+    pdf.sfont("", 9)
+    pdf.set_xy(10, y)
+    pdf.cell(half - 10, 5, pdf.safe(f"Prepared by: {prepared_by}"))
+    pdf.set_xy(10 + half, y)
+    pdf.cell(half - 10, 5, pdf.safe(f"Reviewed & approved by: {signer_2_title}"))
+    pdf.set_xy(10, y + 14)
+    pdf.cell(half - 10, 0, "", border="T")
+    pdf.set_xy(10 + half, y + 14)
+    pdf.cell(half - 10, 0, "", border="T")
+    pdf.set_xy(10, y + 15)
+    pdf.sfont("", 7.5)
+    pdf.cell(half - 10, 5, pdf.safe(f"{signer_1_title} — Signature / Date"))
+    pdf.set_xy(10 + half, y + 15)
+    pdf.cell(half - 10, 5, pdf.safe(f"{signer_2_title} — Signature / Date"))
 
     return bytes(pdf.output())

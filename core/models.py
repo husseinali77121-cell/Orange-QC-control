@@ -110,6 +110,14 @@ class TestDefinition:
     active: bool = True
     created_at: str = ""
     updated_at: str = ""
+    # Quality goals for Sigma-metrics (all optional; older data files
+    # without these keys load fine). TEa is "tea_percent % or tea_abs units,
+    # whichever is greater". bias_percent is the EQA/peer bias, if known.
+    tea_percent: Optional[float] = None
+    tea_abs: Optional[float] = None
+    tea_source: str = ""
+    bias_percent: Optional[float] = None
+    bias_source: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -122,6 +130,11 @@ class TestDefinition:
             "active": self.active,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "tea_percent": self.tea_percent,
+            "tea_abs": self.tea_abs,
+            "tea_source": self.tea_source,
+            "bias_percent": self.bias_percent,
+            "bias_source": self.bias_source,
         }
 
     @staticmethod
@@ -136,6 +149,11 @@ class TestDefinition:
             active=d.get("active", True),
             created_at=d.get("created_at", ""),
             updated_at=d.get("updated_at", ""),
+            tea_percent=d.get("tea_percent"),
+            tea_abs=d.get("tea_abs"),
+            tea_source=d.get("tea_source", ""),
+            bias_percent=d.get("bias_percent"),
+            bias_source=d.get("bias_source", ""),
         )
 
 
