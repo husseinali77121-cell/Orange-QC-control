@@ -278,11 +278,83 @@ def find_existing_record(
     return None
 
 
+def is_before_run(rec: Dict[str, Any], before_date: Optional[str], before_run: Optional[int]) -> bool:
+    """True if `rec` was run strictly before (before_date, before_run).
+    With no before_run, every run on before_date counts as 'not before'."""
+    if before_date is None:
+        return True
+    if rec["date"] != before_date:
+        return rec["date"] < before_date
+    return before_run is not None and int(rec["run_number"]) < int(before_run)
+
+
+def runs_on_date(test_id: str, branch: str, date: str) -> List[int]:
+    """Run numbers already saved for this test/branch on this date (any level)."""
+    return sorted({int(r["run_number"]) for r in load_qc_records(date[:7])
+                   if r["test_id"] == test_id and r["branch"] == branch and r["date"] == date})
+
+
+def delete_qc_record(yyyymm: str, record_id: str, reason: str, commit_message: str,
+                     actor: str = "Unknown") -> None:
+    """Remove ONE wrongly entered result. The removed record is kept in the
+    same month file under `deleted_records` (who / when / why), never lost."""
+    path = _month_path(yyyymm)
+
+    def mutate(content):
+        content = content or {"records": []}
+        keep, gone = [], []
+        for r in content.get("records", []):
+            (gone if r["id"] == record_id else keep).append(r)
+        content["records"] = keep
+        for r in gone:
+            content.setdefault("deleted_records", []).append({
+                "deleted_at": dt.datetime.now().isoformat(), "deleted_by": actor,
+                "reason": reason, "record": r,
+            })
+        return content
+
+    if _github_configured():
+        _gh_write_with_retry(path, mutate, commit_message)
+    else:
+        current = _local_read_or_default(path, {"records": []})
+        _local_write(path, mutate(current))
+
+
+def update_qc_records(yyyymm: str, patches: Dict[str, Dict[str, Any]], commit_message: str,
+                      actor: str = "Unknown") -> None:
+    """Patch several records of one month in ONE write (e.g. a corrected
+    result plus the re-computed verdicts of the other levels of that run).
+    Every changed field is added to the record's audit trail."""
+    path = _month_path(yyyymm)
+
+    def mutate(content):
+        content = content or {"records": []}
+        now = dt.datetime.now().isoformat()
+        for r in content.get("records", []):
+            patch = patches.get(r["id"])
+            if not patch:
+                continue
+            audit = r.setdefault("audit_events", [])
+            for key, new_val in patch.items():
+                if r.get(key) != new_val:
+                    audit.append({"timestamp": now, "actor": actor, "field": key,
+                                  "old_value": r.get(key), "new_value": new_val})
+            r.update(patch)
+        return content
+
+    if _github_configured():
+        _gh_write_with_retry(path, mutate, commit_message)
+    else:
+        current = _local_read_or_default(path, {"records": []})
+        _local_write(path, mutate(current))
+
+
 def load_qc_history_for_level(
     test_id: str,
     level_id: str,
     branch: str,
     before_date: Optional[str] = None,
+    before_run: Optional[int] = None,
     min_points: int = 15,
     max_months_back: int = 36,
     max_empty_streak: int = 6,
@@ -302,6 +374,12 @@ def load_qc_history_for_level(
         empty files for a brand-new test).
     Returns records sorted chronologically (oldest first) — ready to feed
     straight into the Westgard engine as `history`.
+
+    Only results STRICTLY BEFORE the run being evaluated are returned:
+    date < before_date, or the same date with run_number < before_run.
+    (Before Dec 2026 `before_date` only chose which months to read, so a
+    backdated entry was judged against later results of the same month.)
+    When `before_date` is None nothing is cut off (today's view).
     """
     ref = before_date or dt.date.today().isoformat()
     collected: List[Dict[str, Any]] = []
@@ -311,6 +389,7 @@ def load_qc_history_for_level(
         matched = [
             r for r in load_qc_records(yyyymm)
             if r["test_id"] == test_id and r["level_id"] == level_id and r["branch"] == branch
+            and is_before_run(r, before_date, before_run)
         ]
         if matched:
             collected.extend(matched)

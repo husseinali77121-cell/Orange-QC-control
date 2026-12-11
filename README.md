@@ -65,7 +65,7 @@ before trusting it with real QC data):
 | — | CAPA edits silently overwrote the previous value | `update_qc_record()` now appends an `audit_events` entry (who/when/field/old→new) for every changed field, shown in QC History. |
 | — | Dashboard counted per-level *records*, not *runs* — a 2-level rejected run showed as "2 rejected" | `app.py` now groups records back into runs by (test, date, run_number) before counting anything, and adds a "QC Health by Test" overview. |
 | — | Levey-Jennings/Reports plotted raw results across a lot change against one (wrong) set of bands | Added a **standardized Z-score chart mode** (fixed ±1/2/3 bands, always lot-correct) — default, with raw-units still available for single-lot ranges. |
-| — | Any technologist could change Mean/SD/lot from the same login used for daily entry | Added `core.auth.require_admin()` — a separate password gate on `Test Setup` (optional; skipped if `qc_admin_password` isn't set). |
+| — | Any technologist could change Mean/SD/lot from the same login used for daily entry | Added `core.auth.require_admin()` — a separate password gate on `Test Setup` (and on corrections in QC History). Since Dec 2026 admin pages stay closed until `qc_admin_password` is set in secrets. |
 | — | Lot setup accepted overlapping/duplicate effective dates and expiry-before-effective dates | Both are now validated and rejected on the "new lot" form. |
 
 **Not done in this pass** (flagged, not silently dropped — see §5): full

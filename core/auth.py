@@ -45,6 +45,12 @@ def require_login() -> bool:
     except Exception:
         pass
 
+    if not configured_password:
+        # Kept open so the lab isn't locked out, but say so plainly.
+        st.error("⚠️ No QC password is set — anyone with the link can enter. Set `qc_access_password` "
+                 "(and `qc_admin_password`) in the app's secrets (Streamlit Cloud → Settings → Secrets, "
+                 "or `.streamlit/secrets.toml`).")
+
     with st.form("login_form"):
         operator = st.text_input("Operator name / اسم الفني المسؤول")
         branch = st.selectbox("Branch / الفرع", get_branches())
@@ -75,9 +81,10 @@ def require_admin() -> bool:
     the same weight as "who's allowed to change the reference values every
     other page's verdicts depend on".
 
-    If `qc_admin_password` isn't configured in secrets, this gate is
-    skipped (so local/dev use isn't blocked) — same graceful-degradation
-    approach as the general login password.
+    If `qc_admin_password` isn't configured in secrets, admin pages stay
+    CLOSED (Dec 2026 — before, the gate was skipped, so anyone could change
+    mean/SD or lots) and a clear "set the password in secrets" message is
+    shown instead.
     """
     if st.session_state.get("qc_admin_authed"):
         return True
@@ -89,7 +96,10 @@ def require_admin() -> bool:
         pass
 
     if not configured:
-        return True  # no admin password configured -> don't block
+        st.error("🔒 Admin pages are closed: no admin password is set. Add `qc_admin_password = \"...\"` "
+                 "to the app's secrets (Streamlit Cloud → Settings → Secrets, or `.streamlit/secrets.toml`), "
+                 "then reload.")
+        return False
 
     st.warning("🔒 This page changes reference values that every QC verdict depends on. "
                "Supervisor/admin password required.")
