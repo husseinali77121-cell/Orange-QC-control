@@ -71,13 +71,29 @@ def _branch() -> str:
 # Low-level GitHub Contents API helpers
 # ---------------------------------------------------------------------------
 
+def _http_fail(resp, action: str) -> "StorageError":
+    code = resp.status_code
+    if code in (401, 403):
+        why = ("GitHub refused access — the token may have expired or lost access to the repo "
+               "(github_token in Secrets)")
+    elif code == 429:
+        why = "GitHub rate limit — try again in a few minutes"
+    else:
+        why = f"GitHub returned HTTP {code}"
+    return StorageError(f"{why} ({action}).")
+
+
 def _gh_get_file(path: str) -> Optional[Dict[str, Any]]:
     """Returns {"content": dict_or_list, "sha": str} or None if the file doesn't exist yet."""
     url = f"{GITHUB_API}/repos/{_repo()}/contents/{path}"
-    resp = requests.get(url, headers=_headers(), params={"ref": _branch()}, timeout=15)
+    try:
+        resp = requests.get(url, headers=_headers(), params={"ref": _branch()}, timeout=15)
+    except requests.RequestException as e:
+        raise StorageError(f"No connection to GitHub while reading {path} ({type(e).__name__}).") from e
     if resp.status_code == 404:
         return None
-    resp.raise_for_status()
+    if not resp.ok:
+        raise _http_fail(resp, f"reading {path}")
     payload = resp.json()
     raw = base64.b64decode(payload["content"]).decode("utf-8")
     return {"content": json.loads(raw), "sha": payload["sha"]}
@@ -92,14 +108,25 @@ def _gh_put_file(path: str, data: Any, message: str, sha: Optional[str]) -> None
     }
     if sha:
         body["sha"] = sha
-    resp = requests.put(url, headers=_headers(), json=body, timeout=15)
+    try:
+        resp = requests.put(url, headers=_headers(), json=body, timeout=15)
+    except requests.RequestException as e:
+        raise StorageError(f"No connection to GitHub while saving {path} ({type(e).__name__}) — "
+                           "nothing was saved.") from e
     if resp.status_code == 409:
         raise _ConflictError()
-    resp.raise_for_status()
+    if not resp.ok:
+        raise _http_fail(resp, f"saving {path} — nothing was saved")
 
 
 class _ConflictError(Exception):
     pass
+
+
+class StorageError(Exception):
+    """GitHub could not be reached, or refused the request (expired token, no access,
+    rate limit). Raised instead of the raw requests error so a page can show a clear
+    message instead of a red traceback (review 2026-12-11)."""
 
 
 def _gh_read_or_default(path: str, default: Any) -> Any:
@@ -129,7 +156,25 @@ def _gh_write_with_retry(path: str, mutate_fn, message: str, max_retries: int = 
             last_err = e
             time.sleep(0.4 * (attempt + 1))
             continue
-    raise RuntimeError(f"Could not write {path} after {max_retries} retries (conflicts).") from last_err
+    raise StorageError(f"another device kept saving {path} at the same moment ({max_retries} tries) "
+                       "— nothing was saved; press save again") from last_err
+
+
+def _storage_guard(fn):
+    """Public data functions: a StorageError becomes a clear message and the page stops
+    there (no red traceback). Input already typed on the page is kept by Streamlit, so
+    the user can press save again once the connection is back."""
+    import functools
+
+    @functools.wraps(fn)
+    def wrapper(*a, **k):
+        try:
+            return fn(*a, **k)
+        except StorageError as e:
+            st.error(f"❌ مش قادر أوصل لبيانات الـ QC على GitHub دلوقتي — {e} "
+                     "اتأكد من النت وجرّب تاني.")
+            st.stop()
+    return wrapper
 
 
 # ---------------------------------------------------------------------------
@@ -162,6 +207,7 @@ def _local_write(rel_path: str, data: Any) -> None:
 TESTS_PATH = "data/test_definitions.json"
 
 
+@_storage_guard
 def load_test_definitions() -> Dict[str, Any]:
     default = {"tests": {}}
     if _github_configured():
@@ -169,6 +215,7 @@ def load_test_definitions() -> Dict[str, Any]:
     return _local_read_or_default(TESTS_PATH, default)
 
 
+@_storage_guard
 def save_test_definition(test_dict: Dict[str, Any], commit_message: str) -> None:
     def mutate(content):
         content = content or {"tests": {}}
@@ -191,6 +238,7 @@ def _month_path(yyyymm: str) -> str:
     return f"data/qc_records_{yyyymm}.json"
 
 
+@_storage_guard
 def load_qc_records(yyyymm: str) -> List[Dict[str, Any]]:
     default: Dict[str, Any] = {"records": []}
     path = _month_path(yyyymm)
@@ -201,6 +249,7 @@ def load_qc_records(yyyymm: str) -> List[Dict[str, Any]]:
     return content.get("records", [])
 
 
+@_storage_guard
 def load_qc_records_range(months: List[str]) -> List[Dict[str, Any]]:
     """Convenience: load and concatenate several YYYY-MM partitions."""
     out: List[Dict[str, Any]] = []
@@ -209,6 +258,7 @@ def load_qc_records_range(months: List[str]) -> List[Dict[str, Any]]:
     return out
 
 
+@_storage_guard
 def append_qc_records(yyyymm: str, new_records: List[Dict[str, Any]], commit_message: str) -> None:
     path = _month_path(yyyymm)
 
@@ -226,6 +276,7 @@ def append_qc_records(yyyymm: str, new_records: List[Dict[str, Any]], commit_mes
         _local_write(path, current)
 
 
+@_storage_guard
 def update_qc_record(
     yyyymm: str, record_id: str, patch: Dict[str, Any], commit_message: str, actor: str = "Unknown"
 ) -> None:
@@ -265,6 +316,7 @@ def update_qc_record(
         _local_write(path, current)
 
 
+@_storage_guard
 def find_existing_record(
     test_id: str, level_id: str, branch: str, date: str, run_number: int
 ) -> Optional[Dict[str, Any]]:
@@ -288,12 +340,14 @@ def is_before_run(rec: Dict[str, Any], before_date: Optional[str], before_run: O
     return before_run is not None and int(rec["run_number"]) < int(before_run)
 
 
+@_storage_guard
 def runs_on_date(test_id: str, branch: str, date: str) -> List[int]:
     """Run numbers already saved for this test/branch on this date (any level)."""
     return sorted({int(r["run_number"]) for r in load_qc_records(date[:7])
                    if r["test_id"] == test_id and r["branch"] == branch and r["date"] == date})
 
 
+@_storage_guard
 def delete_qc_record(yyyymm: str, record_id: str, reason: str, commit_message: str,
                      actor: str = "Unknown") -> None:
     """Remove ONE wrongly entered result. The removed record is kept in the
@@ -320,6 +374,7 @@ def delete_qc_record(yyyymm: str, record_id: str, reason: str, commit_message: s
         _local_write(path, mutate(current))
 
 
+@_storage_guard
 def update_qc_records(yyyymm: str, patches: Dict[str, Dict[str, Any]], commit_message: str,
                       actor: str = "Unknown") -> None:
     """Patch several records of one month in ONE write (e.g. a corrected
@@ -349,6 +404,7 @@ def update_qc_records(yyyymm: str, patches: Dict[str, Dict[str, Any]], commit_me
         _local_write(path, mutate(current))
 
 
+@_storage_guard
 def load_qc_history_for_level(
     test_id: str,
     level_id: str,
