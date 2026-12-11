@@ -27,7 +27,7 @@ from core.models import QCPoint
 # verdict. Stored on every QCRecord so historical results stay auditable
 # even if the rule set is revised later (see review point P1 "rule
 # configuration not stored with the record").
-ENGINE_VERSION = "1.1.0"
+ENGINE_VERSION = "1.2.0"   # 1.2.0: R-4s = one level >+2SD AND another <-2SD; 4-1s/10x also across levels; history strictly before the run
 
 
 # ---------------------------------------------------------------------------
@@ -87,8 +87,8 @@ RULE_INFO: Dict[str, Dict[str, str]] = {
         "name_ascii": "R-4s",
         "status": "reject",
         "error_type": "Random error",
-        "interpretation": "The range between control levels WITHIN this run exceeded 4SD "
-                           "(one level high, another low).",
+        "interpretation": "Within this run one control level exceeded +2SD and another level "
+                           "exceeded \u22122SD (opposite sides).",
         "action": "REJECT the run. Investigate pipetting precision, air bubbles, incomplete "
                    "mixing, or contamination of one of the controls.",
     },
@@ -101,6 +101,26 @@ RULE_INFO: Dict[str, Dict[str, str]] = {
                            "same side of the mean.",
         "action": "REJECT the run. Investigate calibration drift, reagent deterioration, or "
                    "a slow instrument bias — recalibrate if confirmed.",
+    },
+    "4_1s_across_levels": {
+        "name": "4\u2081s (across levels)",
+        "name_ascii": "4-1s (across levels)",
+        "status": "reject",
+        "error_type": "Systematic error",
+        "interpretation": "Four consecutive control results (both levels, over the last runs) exceeded "
+                           "\u00b11SD on the same side of their means.",
+        "action": "REJECT the run. Investigate calibration drift, reagent deterioration, or "
+                   "a slow instrument bias \u2014 recalibrate if confirmed.",
+    },
+    "10x_across_levels": {
+        "name": "10x\u0304 (across levels)",
+        "name_ascii": "10x (across levels)",
+        "status": "reject",
+        "error_type": "Systematic error",
+        "interpretation": "Ten consecutive control results (both levels, over the last runs) fell on "
+                           "the same side of their means.",
+        "action": "REJECT the run. Strong evidence of a systematic shift \u2014 check reagent "
+                   "lot/expiry, calibration, and consider recalibration.",
     },
     "10x": {
         "name": "10x\u0304",
@@ -269,14 +289,19 @@ def evaluate_run(
                 ))
                 reject_levels_from_across_run.update([a.level_id, b.level_id])
 
-            # R_4s: range between the two levels' z-scores >= 4SD
-            if abs(za - zb) >= 4:
+            # R_4s: one level above +2SD and the other below -2SD in the SAME run
+            # (not just a 4SD range: +2.5 / -1.6 is NOT an R-4s violation)
+            if (za >= 2 and zb <= -2) or (za <= -2 and zb >= 2):
                 violations.append(_make_violation(
                     "r_4s", "within_run", [a.level_id, b.level_id]
                 ))
                 reject_levels_from_across_run.update([a.level_id, b.level_id])
 
     # ---- ACROSS-RUN rules (per level, using chronological history) ----
+    # Only results STRICTLY BEFORE this run count as history. A backdated
+    # entry must not be judged against results that were run after it.
+    run_key = min(p.sort_key for p in new_points) if new_points else None
+    history = [p for p in history if run_key is None or p.sort_key < run_key]
     history_by_level: Dict[str, List[QCPoint]] = {}
     for p in history:
         history_by_level.setdefault(p.level_id, []).append(p)
@@ -333,6 +358,29 @@ def evaluate_run(
         if np.level_id not in reject_levels_from_across_run and abs(np.z) >= 2:
             violations.append(_make_violation("1_2s", "across_run", [np.level_id]))
 
+    # ---- 4-1s / 10x ACROSS LEVELS (Westgard: consecutive results of all
+    # levels, in run order — e.g. 2 levels x 2 runs for 4-1s) ----
+    levels_in_run = {p.level_id for p in new_points}
+    combined = sorted(history + list(new_points), key=lambda p: (p.sort_key, p.level_id))
+    for rule_id, n, need_1sd, same_level_rule in (("4_1s_across_levels", 4, True, "4_1s"),
+                                                   ("10x_across_levels", 10, False, "10x")):
+        window = combined[-n:]
+        if len(window) < n or len({p.level_id for p in window}) < 2:
+            continue          # a single-level window is the within-level rule above
+        zs = [p.z for p in window]
+        if not _same_side(zs) or (need_1sd and not all(abs(z) >= 1 for z in zs)):
+            continue
+        if any(v.rule_id == same_level_rule for v in violations):
+            continue          # already rejected by the same rule within one level
+        involved = sorted({p.level_id for p in window} & levels_in_run) or sorted(levels_in_run)
+        violations.append(_make_violation(rule_id, "across_run", involved))
+        for lid in involved:
+            if lid not in reject_levels_from_across_run:
+                reject_levels_from_across_run.add(lid)
+                # drop a now-redundant 1-2s warning for this level
+                violations[:] = [v for v in violations
+                                 if not (v.rule_id == "1_2s" and v.levels_involved == [lid])]
+
     # ---- overall status ----
     if any(v.status == "reject" for v in violations):
         overall = "reject"
@@ -342,3 +390,19 @@ def evaluate_run(
         overall = "in_control"
 
     return RunEvaluation(overall_status=overall, violations=violations, per_level_z=per_level_z)
+
+
+def status_by_level(evaluation: RunEvaluation, level_ids: List[str]) -> Dict[str, Dict[str, object]]:
+    """Per-level verdict to store on each QCRecord: {"overall_status", "violated_rules"}.
+    Used by QC Entry and by an admin correction in QC History (same logic)."""
+    out: Dict[str, Dict[str, object]] = {}
+    for lid in level_ids:
+        mine = [v for v in evaluation.violations if lid in v.levels_involved]
+        if any(v.status == "reject" for v in mine):
+            status = "reject"
+        elif any(v.status == "warning" for v in mine):
+            status = "warning"
+        else:
+            status = "in_control"
+        out[lid] = {"overall_status": status, "violated_rules": [v.rule_id for v in mine]}
+    return out

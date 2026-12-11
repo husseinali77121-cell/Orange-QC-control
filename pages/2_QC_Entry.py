@@ -34,7 +34,7 @@ import streamlit as st
 
 from core import auth, data_manager
 from core.models import TestDefinition, QCRecord, QCPoint
-from core.westgard_engine import evaluate_run, ENGINE_VERSION
+from core.westgard_engine import evaluate_run, status_by_level, ENGINE_VERSION
 
 st.set_page_config(page_title="QC Entry — Orange Lab QC", page_icon="📝", layout="wide")
 
@@ -65,19 +65,20 @@ extended_rules = c2.checkbox("Apply extended rules (8x / 9x / 12x / 7T)", value=
 # Load enough history PER LEVEL, isolated to this branch, to safely evaluate
 # every rule (including 10x/12x/7T which need up to 12 prior points).
 # ---------------------------------------------------------------------------
+same_day_runs = data_manager.runs_on_date(test_id, branch, run_date.isoformat())
+default_run = (same_day_runs[-1] + 1) if same_day_runs else 1
+run_number = st.number_input("Run number", min_value=1, value=default_run, step=1)
+
+# History = results STRICTLY BEFORE this run (earlier dates, or earlier runs
+# of the same date). A backdated entry is not judged against later results.
 history_by_level = {
     level_id: data_manager.load_qc_history_for_level(
-        test_id=test_id, level_id=level_id, branch=branch, before_date=run_date.isoformat()
+        test_id=test_id, level_id=level_id, branch=branch,
+        before_date=run_date.isoformat(), before_run=int(run_number),
     )
     for level_id in td.levels
 }
 history_raw_all = [r for recs in history_by_level.values() for r in recs]
-
-same_day_runs = sorted({
-    r["run_number"] for recs in history_by_level.values() for r in recs if r["date"] == run_date.isoformat()
-})
-default_run = (same_day_runs[-1] + 1) if same_day_runs else 1
-run_number = st.number_input("Run number", min_value=1, value=default_run, step=1)
 
 st.markdown("### Enter control result(s) for this run")
 level_values = {}
@@ -92,11 +93,13 @@ for level_id, lvl in td.levels.items():
                    f"{version.expiry_date}. Verify control integrity before accepting this run.")
 
     cols = st.columns([2, 1, 1])
+    # Unticked + empty by default: a level that was forgotten must NOT be
+    # saved as a result of 0 (which would be a false reject).
     include = cols[0].checkbox(f"{lvl.control_name}  ·  lot {version.lot_number}  ·  "
-                                f"mean {version.mean:g} ± {version.sd:g}", value=True,
+                                f"mean {version.mean:g} ± {version.sd:g}", value=False,
                                 key=f"inc_{level_id}")
-    val = cols[1].number_input("Result", key=f"val_{level_id}", step=0.01, format="%.3f",
-                                label_visibility="collapsed")
+    val = cols[1].number_input("Result", key=f"val_{level_id}", value=None, step=0.01, format="%.3f",
+                                label_visibility="collapsed", placeholder="result")
     if include:
         level_values[level_id] = (val, version)
 
@@ -105,6 +108,11 @@ submitted = st.button("🔎 Evaluate & Save", type="primary", use_container_widt
 if submitted:
     if not level_values:
         st.error("Select at least one control level and enter a result.")
+        st.stop()
+    missing = [td.levels[lid].control_name for lid, (v, _) in level_values.items() if v is None]
+    if missing:
+        st.error(f"⛔ No result entered for: **{', '.join(missing)}**. Enter the value or untick the "
+                 "level. Nothing was saved.")
         st.stop()
 
     # ---- duplicate guard: block re-submitting the exact same run ----
@@ -120,8 +128,8 @@ if submitted:
         st.error(
             f"⛔ A QC record already exists for {branch} · {td.test_name} · run {run_number} · "
             f"{run_date.isoformat()} for: **{', '.join(duplicates)}**. "
-            "Nothing was saved. If you need to correct a result, edit it from QC History instead "
-            "of re-entering it."
+            "Nothing was saved. If you need to correct a result, an admin can correct or delete it "
+            "from QC History (section \"Correct / delete a result\") instead of re-entering it."
         )
         st.stop()
 
@@ -167,10 +175,7 @@ if submitted:
     # ---- persist (this is the ONE place a verdict is computed; every
     # other page reads overall_status/violated_rules back, it never
     # recomputes them — see README architecture note) ----
-    rule_ids_by_level = {}
-    for v in evaluation.violations:
-        for lid in v.levels_involved:
-            rule_ids_by_level.setdefault(lid, []).append(v.rule_id)
+    verdicts = status_by_level(evaluation, list(level_values))
 
     records_to_save = []
     for level_id, (val, version) in level_values.items():
@@ -183,12 +188,8 @@ if submitted:
             result=val, unit=td.unit,
             mean_used=version.mean, sd_used=version.sd, lot_number=version.lot_number,
             operator=auth.current_operator(),
-            overall_status=("reject" if any(
-                v.status == "reject" for v in evaluation.violations if level_id in v.levels_involved
-            ) else "warning" if any(
-                v.status == "warning" for v in evaluation.violations if level_id in v.levels_involved
-            ) else "in_control"),
-            violated_rules=rule_ids_by_level.get(level_id, []),
+            overall_status=verdicts[level_id]["overall_status"],
+            violated_rules=verdicts[level_id]["violated_rules"],
             extended_rules_enabled=extended_rules,
             engine_version=ENGINE_VERSION,
             timestamp=dt.datetime.now().isoformat(),

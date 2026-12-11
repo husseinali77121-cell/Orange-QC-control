@@ -153,3 +153,80 @@ else:
                 st.caption(f"Before: {ev['old_value']}")
                 st.caption(f"After: {ev['new_value']}")
                 st.markdown("---")
+
+# ---------------------------------------------------------------------------
+# Admin: correct or delete ONE wrongly entered result (QC Entry blocks
+# re-entering the same run, and points here). A correction re-computes the
+# verdict of that run with the same engine, using only results strictly
+# before it; every change goes into the record's audit trail, and a deleted
+# record is kept in the month file under `deleted_records`.
+# ---------------------------------------------------------------------------
+st.divider()
+st.subheader("✏️ Correct / delete a result (admin)")
+
+with st.expander("Open (admin password required)"):
+    if auth.require_admin():
+        from core.models import QCPoint
+        from core.westgard_engine import evaluate_run, status_by_level, ENGINE_VERSION
+
+        def _rlabel(r):
+            return (f"{r['date']} · run {r['run_number']} · {r['branch']} · {r['test_name']} / "
+                    f"{r['control_name']} · result {r['result']:g} · {r['overall_status'].upper()}")
+
+        opts = {_rlabel(r): r for r in records}
+        pick = st.selectbox("Result", list(opts.keys()), key="fix_pick")
+        target = opts[pick]
+        action = st.radio("Action", ["Correct the value", "Delete this result"], horizontal=True,
+                          key="fix_action")
+        reason = st.text_input("Reason (required)", key="fix_reason")
+
+        if action == "Correct the value":
+            new_val = st.number_input("Correct result", value=float(target["result"]), step=0.01,
+                                      format="%.3f", key=f"fix_val_{target['id']}")
+            confirm = st.checkbox(f"I confirm changing {target['result']:g} → {new_val:g}", key="fix_ok")
+            if st.button("💾 Save correction", disabled=not (confirm and reason.strip()), key="fix_save"):
+                month = target["date"][:7]
+                same_run = [r for r in data_manager.load_qc_records(month)
+                            if r["test_id"] == target["test_id"] and r["branch"] == target["branch"]
+                            and r["date"] == target["date"] and r["run_number"] == target["run_number"]]
+                points = [QCPoint(level_id=r["level_id"], date=r["date"], run_number=r["run_number"],
+                                  result=(new_val if r["id"] == target["id"] else r["result"]),
+                                  mean=r["mean_used"], sd=r["sd_used"], record_id=r["id"]) for r in same_run]
+                hist = []
+                for r in same_run:
+                    for h in data_manager.load_qc_history_for_level(
+                            test_id=r["test_id"], level_id=r["level_id"], branch=r["branch"],
+                            before_date=r["date"], before_run=int(r["run_number"])):
+                        hist.append(QCPoint(level_id=h["level_id"], date=h["date"], run_number=h["run_number"],
+                                            result=h["result"], mean=h["mean_used"], sd=h["sd_used"],
+                                            record_id=h["id"]))
+                ev = evaluate_run(points, hist, extended_rules=bool(target.get("extended_rules_enabled")))
+                verdicts = status_by_level(ev, [r["level_id"] for r in same_run])
+                patches = {}
+                for r in same_run:
+                    patch = {**verdicts[r["level_id"]], "engine_version": ENGINE_VERSION}
+                    if r["id"] == target["id"]:
+                        patch["result"] = new_val
+                        patch["correction_reason"] = reason.strip()
+                    patches[r["id"]] = patch
+                data_manager.update_qc_records(
+                    month, patches,
+                    commit_message=(f"QC correction: {target['test_name']} {target['date']} run "
+                                    f"{target['run_number']} {target['control_name']} "
+                                    f"{target['result']:g} -> {new_val:g}"),
+                    actor=auth.current_operator())
+                st.toast(f"Corrected. New verdict for this level: "
+                         f"{verdicts[target['level_id']]['overall_status'].upper()}.", icon="✅")
+                st.rerun()
+        else:
+            confirm = st.checkbox("I confirm deleting this result (it is kept in the deleted-records log)",
+                                  key="del_ok")
+            if st.button("🗑️ Delete result", type="primary", disabled=not (confirm and reason.strip()),
+                         key="del_go"):
+                data_manager.delete_qc_record(
+                    target["date"][:7], target["id"], reason.strip(),
+                    commit_message=(f"QC delete: {target['test_name']} {target['date']} run "
+                                    f"{target['run_number']} {target['control_name']}"),
+                    actor=auth.current_operator())
+                st.toast("Deleted.", icon="🗑️")
+                st.rerun()
