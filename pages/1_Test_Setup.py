@@ -81,15 +81,33 @@ with tab_new:
             li["name"] for li in level_inputs
             if li["expiry"] and li["expiry"] < effective_from
         ]
+        test_id = test_name.strip().lower().replace(" ", "_")
         if not test_name.strip():
             st.error("Test name is required.")
+        elif test_id in defs:
+            # Saving over an existing test_id replaces its whole definition —
+            # every control level and every lot version on record. That used to
+            # happen silently when someone retyped an existing test name
+            # (e.g. "Glucose" twice): the test's lot history disappeared and
+            # older QC dates lost their mean/SD. Refuse, and point at the
+            # right place for each intent.
+            st.error(
+                f"⛔ A test with this name already exists (`{test_id}`). Creating it again would "
+                "replace its control levels and its whole lot history.\n\n"
+                "- Adding a new control lot? Use the **🧪 New lot for existing level** tab.\n"
+                "- Fixing a mistake in the existing test? Edit the data file directly, or ask for "
+                "a proper edit screen.\n"
+                "- A genuinely different analyte? Give it a different name."
+            )
         elif any(li["sd"] <= 0 for li in level_inputs):
             st.error("SD must be greater than 0 for every level (needed for Z-score calculation).")
+        elif any(li["mean"] <= 0 for li in level_inputs):
+            st.error("Mean must be greater than 0 for every level (a control with a target of 0 "
+                     "cannot produce a Z-score).")
         elif bad_expiry:
             st.error(f"Expiry date is before the effective date for: {', '.join(bad_expiry)}. "
                      "Fix the dates and try again.")
         else:
-            test_id = test_name.strip().lower().replace(" ", "_")
             levels = {}
             for i, li in enumerate(level_inputs):
                 level_id = f"level_{i+1}"
@@ -107,7 +125,12 @@ with tab_new:
                 levels=levels, active=True,
                 created_at=dt.datetime.now().isoformat(), updated_at=dt.datetime.now().isoformat(),
             )
-            data_manager.save_test_definition(td.to_dict(), commit_message=f"Add test: {test_name}")
+            try:
+                data_manager.save_test_definition(td.to_dict(), commit_message=f"Add test: {test_name}")
+            except Exception as exc:
+                st.error(f"⛔ Not saved — the storage write failed: {exc}\n\n"
+                         "Nothing was written. Check the connection/secrets and try again.")
+                st.stop()
             st.success(f"Saved **{test_name}** with {n_levels} control level(s).")
             st.rerun()
 
@@ -143,7 +166,12 @@ with tab_edit:
             if active_toggle != td.active:
                 td.active = active_toggle
                 td.updated_at = dt.datetime.now().isoformat()
-                data_manager.save_test_definition(td.to_dict(), commit_message=f"Update active flag: {td.test_name}")
+                try:
+                    data_manager.save_test_definition(
+                        td.to_dict(), commit_message=f"Update active flag: {td.test_name}")
+                except Exception as exc:
+                    st.error(f"⛔ The active flag was NOT saved: {exc}")
+                    st.stop()
                 st.rerun()
 
 # ---------------------------------------------------------------------------
@@ -175,6 +203,8 @@ with tab_lot:
         if submitted_lot:
             if sd <= 0:
                 st.error("SD must be greater than 0.")
+            elif mean <= 0:
+                st.error("Mean must be greater than 0 (a target of 0 cannot produce a Z-score).")
             elif expiry and expiry < eff:
                 st.error("Expiry date can't be before the effective date.")
             elif td.levels[level_id].has_duplicate_effective_date(eff.isoformat()):
@@ -190,9 +220,13 @@ with tab_lot:
                 )
                 td.levels[level_id].versions.append(version)
                 td.updated_at = dt.datetime.now().isoformat()
-                data_manager.save_test_definition(
-                    td.to_dict(), commit_message=f"New lot for {td.test_name}/{level_id}: {lot}"
-                )
+                try:
+                    data_manager.save_test_definition(
+                        td.to_dict(), commit_message=f"New lot for {td.test_name}/{level_id}: {lot}"
+                    )
+                except Exception as exc:
+                    st.error(f"⛔ The new lot was NOT saved: {exc}")
+                    st.stop()
                 st.success(f"New lot `{lot}` added for {td.levels[level_id].control_name}, effective {eff}.")
                 st.rerun()
 
@@ -257,8 +291,12 @@ with tab_goals:
                 gtd.bias_percent = float(bias) if use_bias else None
                 gtd.bias_source = bias_src.strip() if use_bias else ""
                 gtd.updated_at = dt.datetime.now().isoformat()
-                data_manager.save_test_definition(
-                    gtd.to_dict(), commit_message=f"Quality goals for {gtd.test_name}"
-                )
+                try:
+                    data_manager.save_test_definition(
+                        gtd.to_dict(), commit_message=f"Quality goals for {gtd.test_name}"
+                    )
+                except Exception as exc:
+                    st.error(f"⛔ The quality goals were NOT saved: {exc}")
+                    st.stop()
                 st.success(f"Saved quality goals for **{gtd.test_name}**.")
                 st.rerun()
