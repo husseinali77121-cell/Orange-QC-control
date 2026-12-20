@@ -21,6 +21,10 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+# Small white plate behind the ±SD band labels so the dotted reference line
+# does not run through the text.
+_LABEL_BOX = dict(boxstyle="square,pad=0.12", facecolor="white", edgecolor="none", alpha=0.75)
+
 STATUS_COLORS = {
     "in_control": "#2e7d32",   # green
     "warning": "#f9a825",      # amber
@@ -161,13 +165,21 @@ def build_lj_matplotlib(points: List[Dict[str, Any]], mean: float, sd: float, ti
 
     for n, alpha in ((3, 0.05), (2, 0.08), (1, 0.05)):
         ax.axhspan(mean - n * sd, mean + n * sd, color="gray", alpha=alpha)
+    # Band labels sit just INSIDE the axes (x in axes fraction, y in data
+    # units). They used to be placed at x = len(x) - 0.5, i.e. on/past the
+    # right edge, so the PDF cropped them ("+3SD" printed as "3SD", "Mean"
+    # half cut) — the label was unreadable exactly where the reader needs it.
+    ytrans = ax.get_yaxis_transform()
     for n in (1, 2, 3):
         ax.axhline(mean + n * sd, color="gray", linestyle=":", linewidth=0.8)
         ax.axhline(mean - n * sd, color="gray", linestyle=":", linewidth=0.8)
-        ax.text(len(x) - 0.5, mean + n * sd, f"+{n}SD", fontsize=7, va="bottom", color="gray")
-        ax.text(len(x) - 0.5, mean - n * sd, f"-{n}SD", fontsize=7, va="top", color="gray")
+        ax.text(0.995, mean + n * sd, f"+{n}SD", transform=ytrans, fontsize=7,
+                va="bottom", ha="right", color="gray", bbox=_LABEL_BOX)
+        ax.text(0.995, mean - n * sd, f"-{n}SD", transform=ytrans, fontsize=7,
+                va="top", ha="right", color="gray", bbox=_LABEL_BOX)
     ax.axhline(mean, color="black", linewidth=1.2)
-    ax.text(len(x) - 0.5, mean, "Mean", fontsize=7, va="bottom")
+    ax.text(0.995, mean, "Mean", transform=ytrans, fontsize=7, va="bottom", ha="right",
+            bbox=_LABEL_BOX)
 
     ax.plot(x, y, color="#999999", linewidth=0.8, zorder=1)
     ax.scatter(x, y, c=colors, s=45, zorder=2, edgecolors="white", linewidths=0.6)
@@ -203,13 +215,17 @@ def build_lj_matplotlib_zscore(points: List[Dict[str, Any]], title: str) -> byte
 
     for n, alpha in ((3, 0.05), (2, 0.08), (1, 0.05)):
         ax.axhspan(-n, n, color="gray", alpha=alpha)
+    ytrans = ax.get_yaxis_transform()   # labels inside the axes (see build_lj_matplotlib)
     for n in (1, 2, 3):
         ax.axhline(n, color="gray", linestyle=":", linewidth=0.8)
         ax.axhline(-n, color="gray", linestyle=":", linewidth=0.8)
-        ax.text(len(x) - 0.5, n, f"+{n}SD", fontsize=7, va="bottom", color="gray")
-        ax.text(len(x) - 0.5, -n, f"-{n}SD", fontsize=7, va="top", color="gray")
+        ax.text(0.995, n, f"+{n}SD", transform=ytrans, fontsize=7, va="bottom",
+                ha="right", color="gray", bbox=_LABEL_BOX)
+        ax.text(0.995, -n, f"-{n}SD", transform=ytrans, fontsize=7, va="top",
+                ha="right", color="gray", bbox=_LABEL_BOX)
     ax.axhline(0, color="black", linewidth=1.2)
-    ax.text(len(x) - 0.5, 0, "Mean", fontsize=7, va="bottom")
+    ax.text(0.995, 0, "Mean", transform=ytrans, fontsize=7, va="bottom", ha="right",
+            bbox=_LABEL_BOX)
 
     ax.plot(x, y, color="#999999", linewidth=0.8, zorder=1)
     ax.scatter(x, y, c=colors, s=45, zorder=2, edgecolors="white", linewidths=0.6)
