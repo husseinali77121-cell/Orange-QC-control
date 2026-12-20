@@ -43,11 +43,15 @@ Otherwise the header falls back to a plain text wordmark. Drop your saved
 """
 
 import os
+import tempfile
+from contextlib import contextmanager
 from datetime import datetime
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Tuple
 
 from fpdf import FPDF
+from fpdf.enums import XPos, YPos
 
+from core.run_assembly import count_runs
 from core.text_sanitize import sanitize_for_unicode_font, sanitize_for_core_font, has_non_latin_text  # noqa: F401
 
 ASSET_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets")
@@ -55,6 +59,33 @@ ASSET_LOGO_PATH = os.path.join(ASSET_DIR, "Orange_Logo_transparent.png")
 FONT_DIR = os.path.join(ASSET_DIR, "fonts")
 FONT_REGULAR_PATH = os.path.join(FONT_DIR, "DejaVuSans.ttf")
 FONT_BOLD_PATH = os.path.join(FONT_DIR, "DejaVuSans-Bold.ttf")
+
+
+def _font_candidates() -> List[Tuple[str, str]]:
+    """Where to look for the Unicode font, in order.
+
+    1. assets/fonts/ — drop the two TTFs there to pin a specific version.
+    2. matplotlib's bundled DejaVu Sans. matplotlib is already a hard
+       dependency (the LJ charts use it), and it ships the same DejaVu
+       Sans under its mpl-data folder, so a deployment does not depend on
+       someone remembering to copy binary fonts into the repo.
+
+    Before Dec 2026 only path 1 was tried, and assets/fonts/ is not in the
+    repo — so every deployment silently fell back to Helvetica, where the
+    em dash, "La Cité" and the subscript rule names (1₂s …) came out
+    mangled ("-", "La Cite", "1-2s"). The README claimed the font was
+    bundled; it never was.
+    """
+    candidates = [(FONT_REGULAR_PATH, FONT_BOLD_PATH)]
+    try:
+        import matplotlib
+        ttf = os.path.join(matplotlib.get_data_path(), "fonts", "ttf")
+        candidates.append((os.path.join(ttf, "DejaVuSans.ttf"),
+                           os.path.join(ttf, "DejaVuSans-Bold.ttf")))
+    except Exception:
+        pass
+    return candidates
+
 
 STATUS_LABEL = {"in_control": "In control", "warning": "Warning", "reject": "REJECT"}
 STATUS_RGB = {
@@ -75,17 +106,23 @@ class QCReportPDF(FPDF):
 
         self.unicode_font_available = False
         self.font_family = "Helvetica"
-        try:
-            if os.path.exists(FONT_REGULAR_PATH) and os.path.exists(FONT_BOLD_PATH):
-                self.add_font("DejaVu", "", FONT_REGULAR_PATH)
-                self.add_font("DejaVu", "B", FONT_BOLD_PATH)
+        self.font_path_used = ""
+        for regular, bold in _font_candidates():
+            try:
+                if not (os.path.exists(regular) and os.path.exists(bold)):
+                    continue
+                self.add_font("DejaVu", "", regular)
+                self.add_font("DejaVu", "B", bold)
                 self.font_family = "DejaVu"
                 self.unicode_font_available = True
-        except Exception:
-            # Any font-loading problem -> silently fall back to the core
-            # font + the stricter sanitizer. The report must still generate.
-            self.font_family = "Helvetica"
-            self.unicode_font_available = False
+                self.font_path_used = regular
+                break
+            except Exception:
+                # Try the next candidate; worst case we fall back to the core
+                # font + the stricter sanitizer. The report must still generate.
+                self.font_family = "Helvetica"
+                self.unicode_font_available = False
+                self.font_path_used = ""
 
     def safe(self, text: Any) -> str:
         return sanitize_for_unicode_font(text) if self.unicode_font_available else sanitize_for_core_font(text)
@@ -101,10 +138,11 @@ class QCReportPDF(FPDF):
         else:
             self.set_xy(10, 10)
         self.sfont("B", 14)
-        self.cell(0, 7, self.safe(self.lab_name), ln=1)
+        self.cell(0, 7, self.safe(self.lab_name), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
         self.set_x(45 if os.path.exists(ASSET_LOGO_PATH) else 10)
         self.sfont("", 9)
-        self.cell(0, 5, self.safe(f"{self.subtitle} — Branch: {self.branch}"), ln=1)
+        self.cell(0, 5, self.safe(f"{self.subtitle} — Branch: {self.branch}"),
+                  new_x=XPos.LMARGIN, new_y=YPos.NEXT)
         self.set_y(max(self.get_y(), y0 + 24))
         self.set_draw_color(230, 126, 34)
         self.set_line_width(0.6)
@@ -122,10 +160,30 @@ class QCReportPDF(FPDF):
         self.set_text_color(0, 0, 0)
 
 
+@contextmanager
+def _temp_png(png_bytes: bytes):
+    """Unique temp file per chart.
+
+    fpdf2 needs a real file path for `image()`. A fixed name under /tmp meant
+    two people generating reports at the same moment could embed each
+    other's chart (Streamlit runs every session in one process tree).
+    """
+    fd, path = tempfile.mkstemp(suffix=".png", prefix="orange_qc_chart_")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(png_bytes)
+        yield path
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def _section_title(pdf: QCReportPDF, text: str):
     pdf.sfont("B", 11)
     pdf.set_fill_color(255, 237, 220)
-    pdf.cell(0, 7, f"  {pdf.safe(text)}", ln=1, fill=True)
+    pdf.cell(0, 7, f"  {pdf.safe(text)}", fill=True, new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.ln(1)
 
 
@@ -135,7 +193,7 @@ def _kv_row(pdf: QCReportPDF, pairs: List[tuple]):
     for label, value in pairs:
         x, y = pdf.get_x(), pdf.get_y()
         pdf.sfont("B", 8.5)
-        pdf.cell(col_w, 5, pdf.safe(label), ln=0)
+        pdf.cell(col_w, 5, pdf.safe(label), new_x=XPos.RIGHT, new_y=YPos.TOP)
         pdf.set_xy(x, y + 5)
         pdf.sfont("", 9)
         pdf.cell(col_w, 5, pdf.safe(value))
@@ -201,11 +259,9 @@ def generate_qc_summary_pdf(
     pdf.ln(2)
 
     if chart_png_bytes:
-        chart_path = "/tmp/_lj_chart_tmp.png"
-        with open(chart_path, "wb") as f:
-            f.write(chart_png_bytes)
         _section_title(pdf, "Levey-Jennings Chart")
-        pdf.image(chart_path, x=10, w=190)
+        with _temp_png(chart_png_bytes) as chart_path:
+            pdf.image(chart_path, x=10, w=190)
         pdf.ln(3)
 
     _section_title(pdf, "Results log")
@@ -309,8 +365,9 @@ def generate_monthly_qc_pdf(
     page_w = pdf.w - 20
 
     n_levels = len([s for s in summaries if s.n_runs > 0])
-    n_runs = sum(s.n_runs for s in summaries)
-    n_rej = sum(s.n_reject for s in summaries)
+    counts = count_runs(summaries)          # distinct runs, not per-level records
+    n_runs = counts["runs"]
+    n_rej = counts["rejected_runs"]
     n_alert = sum(1 for s in summaries if s.trend.status == "alert")
     n_low_sigma = sum(1 for s in summaries if s.sigma.sigma is not None and s.sigma.sigma < 3)
 
@@ -427,10 +484,8 @@ def generate_monthly_qc_pdf(
             continue
         pdf.add_page()
         _section_title(pdf, f"Trend chart — {label}")
-        tmp = "/tmp/_trend_chart_tmp.png"
-        with open(tmp, "wb") as f:
-            f.write(png)
-        pdf.image(tmp, x=10, w=min(page_w, 230))
+        with _temp_png(png) as tmp:
+            pdf.image(tmp, x=10, w=min(page_w, 230))
 
     # sign-off
     if pdf.get_y() > pdf.h - 45:
