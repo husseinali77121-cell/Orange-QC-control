@@ -20,7 +20,7 @@ Design notes
   (branch, operator, rule evaluation result, CAPA/investigation note).
 """
 
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, fields, asdict
 from datetime import datetime, date
 from typing import Optional, List, Dict, Any
 import uuid
@@ -79,6 +79,34 @@ class ControlLevel:
         if not candidates:
             return None
         return sorted(candidates, key=lambda v: v.effective_from)[-1]
+
+    def reference_version(
+        self,
+        on_date: Optional[str] = None,
+        fallback_records: Optional[List[Dict[str, Any]]] = None,
+    ) -> Optional[LevelVersion]:
+        """Like `active_version`, but for DISPLAY purposes only.
+
+        A chart or a PDF still has to draw reference bands when no lot is
+        active today (e.g. the only lot starts next month, or a lot was
+        entered with a future effective date by mistake). Before Dec 2026
+        pages 3 and 5 called `active_version()` and then read `.mean` off
+        it, so that situation raised AttributeError and the page/report
+        crashed. This returns the newest lot that was actually used by the
+        records being displayed, and only then the newest configured lot —
+        never a silent guess at scoring time (QC Entry still uses
+        `active_version` and refuses to score without one).
+        """
+        version = self.active_version(on_date)
+        if version is not None:
+            return version
+        for rec in reversed(fallback_records or []):
+            for cand in self.versions:
+                if cand.mean == rec.get("mean_used") and cand.sd == rec.get("sd_used"):
+                    return cand
+        if self.versions:
+            return sorted(self.versions, key=lambda v: v.effective_from)[-1]
+        return None
 
     def has_duplicate_effective_date(self, effective_from: str) -> bool:
         return any(v.effective_from == effective_from for v in self.versions)
@@ -254,7 +282,12 @@ class QCRecord:
 
     @staticmethod
     def from_dict(d: Dict[str, Any]) -> "QCRecord":
-        return QCRecord(**d)
+        """Tolerant loader: records in storage may carry extra keys written
+        by later code paths (e.g. `correction_reason` from an admin
+        correction, or `deleted_*` bookkeeping). Those used to raise
+        TypeError here; unknown keys are now ignored."""
+        known = {f.name for f in fields(QCRecord)}
+        return QCRecord(**{k: v for k, v in d.items() if k in known})
 
     @staticmethod
     def new_id() -> str:
