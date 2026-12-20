@@ -36,7 +36,7 @@ if not defs:
     st.stop()
 
 c1, c2, c3 = st.columns(3)
-branch = c1.selectbox("Branch", auth.get_branches())
+branch = c1.selectbox("Branch", auth.get_branches(), index=auth.branch_index())
 sigma_months = c2.slider("Sigma period (months)", 1, 12, 6,
                          help="CV and bias need enough points. With one control a month, "
                               "use 6–12 months.")
@@ -45,8 +45,11 @@ current_lot_only = st.checkbox("Trend monitors: current lot only", value=True,
                                help="Recommended: restart EWMA/CUSUM when a new lot starts.")
 
 today = dt.date.today().isoformat()
-sigma_recs = data_manager.load_qc_records_range(data_manager.last_n_months(sigma_months, today))
-trend_recs = data_manager.load_qc_records_range(data_manager.last_n_months(trend_months, today))
+sigma_window = data_manager.last_n_months(sigma_months, today)
+trend_window = data_manager.last_n_months(trend_months, today)
+pool = data_manager.load_qc_records_by_month(sorted(set(sigma_window) | set(trend_window)))
+sigma_recs = [r for m in sigma_window for r in pool.get(m, [])]
+trend_recs = [r for m in trend_window for r in pool.get(m, [])]
 
 rows = build_level_summaries(defs, sigma_recs, branch=branch,
                              trend_records=trend_recs, trend_current_lot_only=current_lot_only)
