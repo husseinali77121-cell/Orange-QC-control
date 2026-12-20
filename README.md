@@ -27,6 +27,46 @@ deployed on Streamlit Community Cloud.
 
 ---
 
+## 0c. Changelog — v1.3 (Dec 2026 line-by-line review)
+
+A second full review, this time running the code instead of reading it. Every
+item below was reproduced before it was fixed, and each one has a test that
+fails on the old behaviour.
+
+| Severity | Defect (verified) | Fix |
+|---|---|---|
+| P0 | **Local mode read/wrote `./data/data/`.** The logical paths already began with `data/` and `LOCAL_DATA_DIR` already ended in `data`. Symptom: after saving, the app still looked empty (it read a different folder than the README and `.gitignore` describe), and locally saved QC records fell outside `.gitignore`'s `data/*.json`, so they could be committed to the code repo by accident. | Logical paths are bare (`test_definitions.json`, `qc_records_YYYY-MM.json`); only the GitHub path gets the `data/` prefix, so existing data repos are unchanged. `tests/test_local_mode_paths.py`. |
+| P0 | **Levey-Jennings crashed** (`AttributeError: 'NoneType' object has no attribute 'mean'`) whenever no lot was active on the chosen date, e.g. the only lot is dated next month, or a lot was registered with a future effective date. Raw-units chart mode only. | `ControlLevel.reference_version()` falls back to the lot the plotted records were actually scored against, and the page stops with a clear message if there is no lot at all. `tests/test_pages_smoke.py`. |
+| P0 | **The PDF report crashed** the same way (`'NoneType' has no attribute 'lot_number'`), so a technologist could not print a report for that date range. | Same fallback in the report page. `tests/test_pages_smoke.py`, `tests/test_pdf_report.py`. |
+| P0 | **Every PDF silently lost non-ASCII text.** `assets/fonts/` (the "bundled DejaVu Sans" from v1.1) was never in the repo, so the report always fell back to Helvetica + the ASCII sanitizer: the em dash printed as `-`, "La Cité" as "La Cite", and the rule names as `1-2s` instead of `1₂s`. | The font is resolved from `assets/fonts/` first, then from matplotlib's bundled DejaVu Sans (matplotlib is already a dependency). Real Unicode output now works with no binary files to remember. `tests/test_pdf_report.py`. |
+| P1 | **Creating a test with an existing name replaced it**, wiping its control levels and every lot version on record. | Refused, with a pointer to "New lot" for the common case. `tests/test_pages_smoke.py`. |
+| P1 | **The monthly PDF counted per-level records as runs**: a two-level rejected run printed "Rejected runs: 2" (the same overstatement `app.py` had already been fixed for). | Distinct run counts via `core/run_assembly.count_runs()`. `tests/test_run_assembly.py`. |
+| P1 | **QC Entry kept a stale run number** when the date changed (the widget kept its value), so a run could be saved under the previous day's number, which then skewed the run grouping and every across-run rule. | The widget is keyed by date; after a save the form clears and the number recomputes from what is stored. |
+| P1 | **A run entered level-by-level was never evaluated as one run**: entering Level 2 after Level 1 was saved skipped the within-run rules (2-2s within-run, R-4s) and left Level 1's stored verdict stale, so the same run had two verdicts depending on submission order. | QC Entry assembles the whole run (`core/run_assembly.merge_run_points`), evaluates it once, and refreshes the already-saved levels with an audit entry. `tests/test_pages_smoke.py`. |
+| P1 | **Admin correction carried the wrong reason and confirmation**: the reason box and the "I confirm" checkbox shared one key across records, so a reason typed for record A stayed when record B was selected, and B could be changed with A's reason and without anyone confirming B. | Widget keys are per record. |
+| P1 | **A failed storage write showed a raw traceback** after the page had already printed a verdict or "Investigation saved". | Every write path catches the error and says plainly that nothing was saved. |
+| P2 | Chart branch selectors on Levey-Jennings / Reports / Sigma defaulted to the FIRST configured branch, so a technologist signed in at Diamond opened La Cité's data unless they noticed. | Defaults to the signed-in branch. |
+| P2 | A QC result could be saved with a **future date** (default date input, one click away), where later runs read it as history. | Refused with a clear message. `tests/test_pages_smoke.py`. |
+| P2 | The ±SD band labels on the PDF chart were drawn at the plot's right edge and got cropped: "+3SD" printed as "3SD", "Mean" half cut. | Labels sit inside the axes on a small white plate. |
+| P2 | Chart PNGs were written to fixed `/tmp` names, so two people generating reports at the same moment could embed each other's chart. | Unique temp file per chart. |
+| P2 | `fpdf2`'s `ln=` parameter is deprecated (and `requirements.txt` allows any 2.x, so a future release can remove it, breaking every report). | Replaced with `new_x`/`new_y`. |
+| P2 | Every page re-downloaded overlapping month files: QC Entry once per control level, Reports/Sigma twice for overlapping windows. On GitHub mode that is seconds of waiting on every click. | `load_qc_history_for_levels()` (one backward scan for all levels) and `load_qc_records_by_month()` (one read per month). `tests/test_data_manager_loading.py`. |
+| P3 | `.streamlit/secrets.toml.example` did not mention `qc_admin_password`, so following the setup instructions left Test Setup locked with no hint. | Added, with a note on what it gates. |
+| P3 | `QCRecord.from_dict()` raised `TypeError` on any record carrying an extra key (e.g. `correction_reason` written by the admin correction). Dead code today, a trap tomorrow. | Unknown keys are ignored. `tests/test_models.py`. |
+
+**Test count:** 100 before this pass, **138 now**, all passing
+(`python -m pytest -q`). New files: `test_local_mode_paths.py`,
+`test_run_assembly.py`, `test_models.py`, `test_pdf_report.py`,
+`test_data_manager_loading.py`, `test_pages_smoke.py`. The last one executes
+all seven pages through `streamlit.testing.AppTest`, which is what would have
+caught both P0 crashes.
+
+**Migration note:** if you ever ran the app in LOCAL mode before v1.3, its
+files are under `./data/data/`. Move them up one level
+(`mv data/data/*.json data/`) or they will look lost.
+
+**Still open, needs a decision or data from you:** see §5a.
+
 ## 0. Changelog — v1.2 (Sigma-metrics, EWMA/CUSUM, monthly report)
 
 | Area | What's new |
@@ -42,7 +82,7 @@ deployed on Streamlit Community Cloud.
 
 **Tested here:** 56 new unit tests (sigma, trend monitors, summary builder) on top of the existing 29 — 85 total, all passing. The EWMA/CUSUM Matplotlib chart was rendered and checked. Streamlit, Plotly and fpdf2 weren't installable in this sandbox, so the new page and the monthly PDF are compile-checked only. Run one monthly report locally before relying on it.
 
-**Note:** `assets/fonts/` (DejaVu Sans) is mentioned below but isn't in the repo, so PDFs currently fall back to the core font + sanitizer. Add the two TTF files to get full Unicode output.
+**Note (fixed in v1.3):** `assets/fonts/` (DejaVu Sans) is mentioned below but isn't in the repo. PDFs no longer degrade because of it: the font is now also resolved from matplotlib's bundled DejaVu Sans. Dropping the two TTFs into `assets/fonts/` still pins a specific version.
 
 ## 0b. Changelog — v1.1 (post-review fixes)
 
@@ -82,27 +122,28 @@ scoped out on purpose rather than rushed.
 orange_qc_control/
 ├── app.py                          # login + home dashboard (run-level metrics, QC health by test)
 ├── pages/
-│   ├── 1_⚙️_Test_Setup.py           # define tests & control levels (admin-gated, versioned lots)
-│   ├── 2_📝_QC_Entry.py             # enter results -> instant Westgard verdict (source of truth)
-│   ├── 3_📊_Levey_Jennings.py       # chart from SAVED verdicts, standardized Z-score option
-│   ├── 4_📋_QC_History.py           # audit log + structured CAPA + change history
-│   └── 5_🖨️_Reports.py              # PDF summary report, from SAVED verdicts
+│   ├── 1_Test_Setup.py             # tests & control levels (admin-gated, versioned lots, TEa/bias)
+│   ├── 2_QC_Entry.py               # enter results -> instant Westgard verdict (source of truth)
+│   ├── 3_Levey_Jennings.py         # chart from SAVED verdicts, standardized Z-score option
+│   ├── 4_QC_History.py             # audit log + structured CAPA + admin correct/delete
+│   ├── 5_Reports.py                # single test/level PDF + monthly all-tests PDF
+│   └── 6_Sigma_and_Trends.py       # Sigma-metrics + EWMA/CUSUM trend monitoring (advisory)
 ├── core/
 │   ├── models.py                   # TestDefinition / ControlLevel / LevelVersion / QCPoint / QCRecord
 │   ├── westgard_engine.py          # pure-logic rule engine (no Streamlit/IO — unit testable)
+│   ├── run_assembly.py             # one run = one verdict (merge levels, count distinct runs)
 │   ├── data_manager.py             # GitHub Contents API persistence + local-mode fallback
 │   ├── date_utils.py               # pure month-range helpers (unit tested)
 │   ├── text_sanitize.py            # pure PDF/CSV text-safety helpers (unit tested)
-│   ├── auth.py                     # operator/branch login + separate admin gate for Test Setup
+│   ├── sigma.py                    # Sigma-metric + advisory Westgard Sigma Rules (unit tested)
+│   ├── trend_monitor.py            # EWMA / CUSUM on lot-safe Z-scores (unit tested)
+│   ├── quality_summary.py          # one summary row per test/level (pages 5 and 6 share it)
+│   ├── auth.py                     # operator/branch login + separate admin gate
 │   ├── charts.py                   # Levey-Jennings: raw-unit + standardized Z-score, Plotly + Matplotlib
-│   └── pdf_report.py                # fpdf2 report, embeds a Unicode font (DejaVu Sans)
-├── tests/
-│   ├── test_westgard_engine.py     # 14 tests — rule logic
-│   ├── test_text_sanitize.py       # 8 tests — PDF/Unicode safety (the P0 bug's regression tests)
-│   └── test_date_utils.py          # 7 tests — month-range math
-├── assets/
-│   ├── fonts/DejaVuSans.ttf, DejaVuSans-Bold.ttf   # bundled, no network needed
-│   └── (drop Orange_Logo_transparent.png here for the PDF header)
+│   ├── trend_charts.py             # EWMA/CUSUM charts, Plotly + Matplotlib
+│   └── pdf_report.py               # fpdf2 reports, Unicode font (assets/ or matplotlib's DejaVu)
+├── tests/                          # 138 tests: pure logic + real page runs + real PDF bytes
+├── assets/                         # optional fonts/ (drop DejaVu TTFs to pin), logo PNG
 ├── data/                           # local-mode JSON storage (gitignored)
 ├── .streamlit/secrets.toml.example
 ├── requirements.txt
@@ -147,9 +188,8 @@ the Z-scores (and therefore the rule verdicts) of past runs.
 `active_version()` returns `None` (not a wrong future lot) if nothing was
 effective yet on the requested date.
 
-Validated with **29 unit tests** across three files (`tests/`), all
-passing in this sandbox (pure-logic tests only — see §6 on what still
-needs a live run).
+Validated with **138 tests** in `tests/` (pure logic, the PDF byte output, and
+all seven pages executed through `streamlit.testing.AppTest`), all passing.
 
 ## 3. Running it
 
@@ -222,16 +262,48 @@ Termux before you connect it to a real data repo.
   — the current "QC Health by Test" list is a first pass in that
   direction, not the final UI.
 
+## 5a. Open items that need your decision or data (v1.3)
+
+These are the things the review could not close by itself, deliberately left
+open rather than guessed at:
+
+1. **`Data/` vs `data/`**: the repo still carries an empty `Data/` folder next
+   to the `data/` the app writes. Harmless, but it is what confused the local
+   mode path in the first place. Delete it when convenient (I left it alone).
+2. **A shared login**: one QC password + a typed operator name. That is fine
+   for ISO traceability of "who ran it", but anyone can type anyone's name.
+   Per-person logins are a decision for you and Dr. Tarek, not a bug fix.
+3. **Run numbering when a second level is entered late**: the form defaults to
+   the NEXT run number, so adding Level 2 to an existing run means setting the
+   number back manually. If your workflow is "one level at a time", say so and
+   the default can follow the last run instead.
+4. **CLIA TEa table**: the suggestions in `core/sigma.py` are transcribed, not
+   verified against the current CLIA document for every analyte. Each test's
+   TEa still needs Dr. Tarek's sign-off before Sigma numbers are used for
+   decisions.
+5. **Sigma-based rule selection per test**: still advisory by design; switching
+   the engine to per-test rule sets is a QA decision.
+6. **Arabic on the PDF**: DejaVu has no Arabic glyphs, so Arabic names still
+   print as `[non-Latin text]`. Arabic shaping needs a font + reshaping step
+   (the same approach used on the semen worksheet / price lists).
+7. **A CI workflow**: the repo has no `.github/workflows`. Adding one that runs
+   `pytest` on every push is a five-line file; I did not add it because you did
+   not ask for a change to how the repo is built.
+
 ## 6. What still needs a live run before you trust it with real data
 
-This sandbox has no network access, so `streamlit`, `plotly`, and
-`fpdf2` couldn't be installed here — every file passed `py_compile` and
-the pure-logic modules (engine, sanitizer, date math) are unit tested,
-but the Streamlit pages and the actual PDF byte output have only been
-reviewed, not executed. Before relying on this for real QC decisions:
-run `streamlit run app.py` locally, walk through Test Setup → QC Entry →
-Levey-Jennings → Reports once with a couple of sample control lots, and
-generate one real PDF to eyeball.
+The test suite now runs every page and generates real PDFs, so the "compile
+checked only" caveat from v1.1 is gone. What it still cannot prove:
+
+- A real `streamlit run app.py` on your machine/Termux against your real
+  secrets (GitHub data repo, passwords, branches).
+- Printing one monthly and one single-test PDF on the actual printer, to check
+  the sign-off lines land where you want them.
+- Behaviour under two people entering QC at the same time (the retry-on-409
+  path exists but has only been exercised with a mocked API).
+
+Recommended first live pass: Test Setup → QC Entry (two levels) → Levey-Jennings
+→ Reports, then one monthly report.
 
 ## 7. Governance note
 

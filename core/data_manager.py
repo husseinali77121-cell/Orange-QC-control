@@ -18,8 +18,18 @@ Two modes, auto-selected:
    your data repo.
 
 Storage layout (mirrors HVMS's monthly-partition idea, schema-lite):
-  data/test_definitions.json          -> all TestDefinition configs (small, rarely changes)
-  data/qc_records_YYYY-MM.json        -> QCRecords for that month (append-heavy)
+  test_definitions.json               -> all TestDefinition configs (small, rarely changes)
+  qc_records_YYYY-MM.json             -> QCRecords for that month (append-heavy)
+
+Where those files physically live depends on the mode:
+  GitHub mode -> <data repo>/data/<file>     (DATA_DIR_PREFIX, unchanged from v1.0
+                                             so existing data repos keep working)
+  Local mode  -> <this repo>/data/<file>     (matches .gitignore's data/*.json)
+
+Before Dec 2026 the logical paths already started with "data/", so local mode
+wrote to ./data/data/ — outside .gitignore, and invisible to the documented
+./data/ location. Fixed by keeping the logical paths bare and prefixing only
+the GitHub path.
 
 Only JSON, base64-encoded for GitHub Contents API as required by GitHub.
 """
@@ -38,6 +48,15 @@ from core.date_utils import last_n_months, months_between  # noqa: F401  (re-exp
 
 GITHUB_API = "https://api.github.com"
 LOCAL_DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
+
+# Folder inside the GitHub DATA repo that holds the JSON files. Kept as "data/"
+# so existing data repos (and their history) keep working unchanged.
+DATA_DIR_PREFIX = "data/"
+
+
+def _gh_path(rel_path: str) -> str:
+    """Map a logical file name to its path inside the GitHub data repo."""
+    return f"{DATA_DIR_PREFIX}{rel_path}"
 
 
 # NOTE: last_n_months / months_between now live in core/date_utils.py
@@ -159,13 +178,13 @@ def _local_write(rel_path: str, data: Any) -> None:
 # Public API — test definitions
 # ---------------------------------------------------------------------------
 
-TESTS_PATH = "data/test_definitions.json"
+TESTS_PATH = "test_definitions.json"
 
 
 def load_test_definitions() -> Dict[str, Any]:
     default = {"tests": {}}
     if _github_configured():
-        return _gh_read_or_default(TESTS_PATH, default)
+        return _gh_read_or_default(_gh_path(TESTS_PATH), default)
     return _local_read_or_default(TESTS_PATH, default)
 
 
@@ -176,7 +195,7 @@ def save_test_definition(test_dict: Dict[str, Any], commit_message: str) -> None
         return content
 
     if _github_configured():
-        _gh_write_with_retry(TESTS_PATH, mutate, commit_message)
+        _gh_write_with_retry(_gh_path(TESTS_PATH), mutate, commit_message)
     else:
         current = _local_read_or_default(TESTS_PATH, {"tests": {}})
         current = mutate(current)
@@ -188,14 +207,15 @@ def save_test_definition(test_dict: Dict[str, Any], commit_message: str) -> None
 # ---------------------------------------------------------------------------
 
 def _month_path(yyyymm: str) -> str:
-    return f"data/qc_records_{yyyymm}.json"
+    """Logical (local-relative) path of one month's QC partition."""
+    return f"qc_records_{yyyymm}.json"
 
 
 def load_qc_records(yyyymm: str) -> List[Dict[str, Any]]:
     default: Dict[str, Any] = {"records": []}
     path = _month_path(yyyymm)
     if _github_configured():
-        content = _gh_read_or_default(path, default)
+        content = _gh_read_or_default(_gh_path(path), default)
     else:
         content = _local_read_or_default(path, default)
     return content.get("records", [])
@@ -209,6 +229,17 @@ def load_qc_records_range(months: List[str]) -> List[Dict[str, Any]]:
     return out
 
 
+def load_qc_records_by_month(months: List[str]) -> Dict[str, List[Dict[str, Any]]]:
+    """Load each month partition exactly ONCE, keyed by YYYY-MM.
+
+    In GitHub mode every `load_qc_records` call is an HTTP round-trip, and the
+    report/Sigma pages ask for overlapping windows (e.g. 6 months of Sigma and
+    12 months of trend) — the same file was being downloaded twice, which is
+    seconds of waiting on every render. Callers slice this dict instead.
+    """
+    return {m: load_qc_records(m) for m in dict.fromkeys(months)}
+
+
 def append_qc_records(yyyymm: str, new_records: List[Dict[str, Any]], commit_message: str) -> None:
     path = _month_path(yyyymm)
 
@@ -219,7 +250,7 @@ def append_qc_records(yyyymm: str, new_records: List[Dict[str, Any]], commit_mes
         return content
 
     if _github_configured():
-        _gh_write_with_retry(path, mutate, commit_message)
+        _gh_write_with_retry(_gh_path(path), mutate, commit_message)
     else:
         current = _local_read_or_default(path, {"records": []})
         current = mutate(current)
@@ -258,7 +289,7 @@ def update_qc_record(
         return content
 
     if _github_configured():
-        _gh_write_with_retry(path, mutate, commit_message)
+        _gh_write_with_retry(_gh_path(path), mutate, commit_message)
     else:
         current = _local_read_or_default(path, {"records": []})
         current = mutate(current)
@@ -314,7 +345,7 @@ def delete_qc_record(yyyymm: str, record_id: str, reason: str, commit_message: s
         return content
 
     if _github_configured():
-        _gh_write_with_retry(path, mutate, commit_message)
+        _gh_write_with_retry(_gh_path(path), mutate, commit_message)
     else:
         current = _local_read_or_default(path, {"records": []})
         _local_write(path, mutate(current))
@@ -343,7 +374,7 @@ def update_qc_records(yyyymm: str, patches: Dict[str, Dict[str, Any]], commit_me
         return content
 
     if _github_configured():
-        _gh_write_with_retry(path, mutate, commit_message)
+        _gh_write_with_retry(_gh_path(path), mutate, commit_message)
     else:
         current = _local_read_or_default(path, {"records": []})
         _local_write(path, mutate(current))
@@ -401,6 +432,49 @@ def load_qc_history_for_level(
             break
 
     collected.sort(key=lambda r: (r["date"], r["run_number"]))
+    return collected
+
+
+def load_qc_history_for_levels(
+    test_id: str,
+    level_ids: List[str],
+    branch: str,
+    before_date: Optional[str] = None,
+    before_run: Optional[int] = None,
+    min_points: int = 15,
+    max_months_back: int = 36,
+    max_empty_streak: int = 6,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """`load_qc_history_for_level` for several levels in ONE backward scan.
+
+    QC Entry needs the history of every control level of a test on each
+    render; calling the single-level loader per level re-downloaded the same
+    month files once per level. Each month is now read once and filtered per
+    level. Per-level results are identical to the single-level loader.
+    """
+    ref = before_date or dt.date.today().isoformat()
+    collected: Dict[str, List[Dict[str, Any]]] = {lid: [] for lid in level_ids}
+    empty_streak = 0
+
+    for yyyymm in last_n_months(max_months_back, ref):
+        month_records = load_qc_records(yyyymm)
+        any_match = False
+        for level_id in level_ids:
+            matched = [
+                r for r in month_records
+                if r["test_id"] == test_id and r["level_id"] == level_id and r["branch"] == branch
+                and is_before_run(r, before_date, before_run)
+            ]
+            if matched:
+                collected[level_id].extend(matched)
+                any_match = True
+        empty_streak = 0 if any_match else empty_streak + 1
+
+        if all(len(v) >= min_points for v in collected.values()) or empty_streak >= max_empty_streak:
+            break
+
+    for level_id, recs in collected.items():
+        recs.sort(key=lambda r: (r["date"], r["run_number"]))
     return collected
 
 

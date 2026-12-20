@@ -123,6 +123,18 @@ def current_branch() -> str:
     return st.session_state.get("qc_branch", get_branches()[0])
 
 
+def branch_index() -> int:
+    """Index of the signed-in branch inside get_branches(), for selectboxes.
+
+    Pages 3/5/6 used to default their Branch selector to the FIRST configured
+    branch, so a technologist signed in at Diamond opened the chart/report
+    page on La Cité's data unless they noticed and switched.
+    """
+    branches = get_branches()
+    current = current_branch()
+    return branches.index(current) if current in branches else 0
+
+
 def logout_button():
     if st.sidebar.button("🚪 Logout / خروج"):
         for k in ("qc_authed", "qc_operator", "qc_branch", "qc_admin_authed"):

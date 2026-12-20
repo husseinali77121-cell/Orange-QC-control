@@ -34,6 +34,7 @@ import streamlit as st
 
 from core import auth, data_manager
 from core.models import TestDefinition, QCRecord, QCPoint
+from core.run_assembly import merge_run_points
 from core.westgard_engine import evaluate_run, status_by_level, ENGINE_VERSION
 
 st.set_page_config(page_title="QC Entry — Orange Lab QC", page_icon="📝", layout="wide")
@@ -43,6 +44,14 @@ if not auth.require_login():
 auth.logout_button()
 
 st.title("📝 QC Entry")
+
+# Deferred form reset: after a successful save we clear the entry widgets on
+# the next rerun, so the technologist can still read the verdict that was
+# just saved instead of the page blanking out under them.
+if st.session_state.pop("qc_clear_entry_form", False):
+    for _k in [k for k in st.session_state
+               if k.startswith("inc_") or k.startswith("val_") or k.startswith("run_number_")]:
+        st.session_state.pop(_k, None)
 
 defs = data_manager.load_test_definitions().get("tests", {})
 defs = {k: v for k, v in defs.items() if v.get("active", True)}
@@ -67,17 +76,21 @@ extended_rules = c2.checkbox("Apply extended rules (8x / 9x / 12x / 7T)", value=
 # ---------------------------------------------------------------------------
 same_day_runs = data_manager.runs_on_date(test_id, branch, run_date.isoformat())
 default_run = (same_day_runs[-1] + 1) if same_day_runs else 1
-run_number = st.number_input("Run number", min_value=1, value=default_run, step=1)
+# Keyed by date on purpose: without a key the widget keeps whatever value it
+# had, so changing the date left the previous day's run number in the box and
+# the run was saved under the wrong number (which then broke the run grouping
+# and the across-run rules that depend on run order).
+run_number = st.number_input("Run number", min_value=1, value=default_run, step=1,
+                              key=f"run_number_{run_date.isoformat()}")
 
 # History = results STRICTLY BEFORE this run (earlier dates, or earlier runs
 # of the same date). A backdated entry is not judged against later results.
-history_by_level = {
-    level_id: data_manager.load_qc_history_for_level(
-        test_id=test_id, level_id=level_id, branch=branch,
-        before_date=run_date.isoformat(), before_run=int(run_number),
-    )
-    for level_id in td.levels
-}
+# One backward scan for every level of this test (each month file is read
+# once, not once per level — every read is an HTTP call in GitHub mode).
+history_by_level = data_manager.load_qc_history_for_levels(
+    test_id=test_id, level_ids=list(td.levels), branch=branch,
+    before_date=run_date.isoformat(), before_run=int(run_number),
+)
 history_raw_all = [r for recs in history_by_level.values() for r in recs]
 
 st.markdown("### Enter control result(s) for this run")
@@ -109,6 +122,10 @@ if submitted:
     if not level_values:
         st.error("Select at least one control level and enter a result.")
         st.stop()
+    if run_date > dt.date.today():
+        st.error(f"⛔ The date {run_date.isoformat()} is in the future. Nothing was saved — "
+                 "pick today's date (a future-dated result would be read as history by later runs).")
+        st.stop()
     missing = [td.levels[lid].control_name for lid, (v, _) in level_values.items() if v is None]
     if missing:
         st.error(f"⛔ No result entered for: **{', '.join(missing)}**. Enter the value or untick the "
@@ -133,13 +150,26 @@ if submitted:
         )
         st.stop()
 
-    new_points = []
-    meta = {}
+    yyyymm = run_date.strftime("%Y-%m")
+    entered_points = {}
     for level_id, (val, version) in level_values.items():
-        p = QCPoint(level_id=level_id, date=run_date.isoformat(), run_number=int(run_number),
-                    result=val, mean=version.mean, sd=version.sd)
-        new_points.append(p)
-        meta[level_id] = version
+        entered_points[level_id] = QCPoint(
+            level_id=level_id, date=run_date.isoformat(), run_number=int(run_number),
+            result=val, mean=version.mean, sd=version.sd)
+
+    # Levels of this SAME run that were saved earlier (e.g. Level 1 entered
+    # this morning, Level 2 now). They are part of the run, so the within-run
+    # rules must see them — and their stored verdict has to be refreshed,
+    # otherwise one run ends up with two different verdicts depending on which
+    # level was submitted last.
+    existing_same_run = [
+        r for r in data_manager.load_qc_records(yyyymm)
+        if r["test_id"] == test_id and r["branch"] == branch
+        and r["date"] == run_date.isoformat() and int(r["run_number"]) == int(run_number)
+        and r["level_id"] not in entered_points
+    ]
+    run_points = merge_run_points(entered_points, existing_same_run)
+    new_points = list(run_points.values())
 
     history_points = [
         QCPoint(level_id=r["level_id"], date=r["date"], run_number=r["run_number"],
@@ -158,7 +188,14 @@ if submitted:
         st.success("### 🟢 Status: IN CONTROL")
 
     for lid, z in evaluation.per_level_z.items():
-        st.caption(f"{td.levels[lid].control_name}: result = {level_values[lid][0]:g} → Z = {z:+.2f}")
+        st.caption(f"{td.levels[lid].control_name}: result = {run_points[lid].result:g} → Z = {z:+.2f}")
+    if existing_same_run:
+        st.caption(
+            "ℹ️ This run already had: "
+            + ", ".join(sorted(td.levels[r["level_id"]].control_name for r in existing_same_run))
+            + " saved. The verdict below covers the whole run, and those saved results are updated "
+              "to match it."
+        )
 
     if evaluation.violations:
         for v in evaluation.violations:
@@ -175,7 +212,7 @@ if submitted:
     # ---- persist (this is the ONE place a verdict is computed; every
     # other page reads overall_status/violated_rules back, it never
     # recomputes them — see README architecture note) ----
-    verdicts = status_by_level(evaluation, list(level_values))
+    verdicts = status_by_level(evaluation, list(run_points))
 
     records_to_save = []
     for level_id, (val, version) in level_values.items():
@@ -196,9 +233,40 @@ if submitted:
         )
         records_to_save.append(rec.to_dict())
 
-    yyyymm = run_date.strftime("%Y-%m")
-    data_manager.append_qc_records(
-        yyyymm, records_to_save,
-        commit_message=f"QC entry: {td.test_name} run {run_number} on {run_date.isoformat()} ({branch})"
-    )
+    try:
+        data_manager.append_qc_records(
+            yyyymm, records_to_save,
+            commit_message=f"QC entry: {td.test_name} run {run_number} on {run_date.isoformat()} ({branch})"
+        )
+    except Exception as exc:
+        st.error(f"⛔ NOT SAVED — the storage write failed: {exc}\n\n"
+                 "The verdict above was computed but nothing was written to the QC log. "
+                 "Try again; if it keeps failing, check the GitHub token / data repo in the app secrets.")
+        st.stop()
+
+    # Refresh the stored verdicts of the other levels of this run (only the
+    # ones that actually changed — update_qc_records audits every change).
+    patches = {}
+    for r in existing_same_run:
+        new_verdict = verdicts[r["level_id"]]
+        if (r.get("overall_status") != new_verdict["overall_status"]
+                or r.get("violated_rules") != new_verdict["violated_rules"]):
+            patches[r["id"]] = {**new_verdict, "engine_version": ENGINE_VERSION}
+    if patches:
+        try:
+            data_manager.update_qc_records(
+                yyyymm, patches,
+                commit_message=(f"QC verdict refresh: {td.test_name} run {run_number} on "
+                                f"{run_date.isoformat()} ({branch}) — full-run evaluation"),
+                actor=auth.current_operator())
+        except Exception as exc:
+            st.warning(f"⚠️ The new result was saved, but updating the other level(s) of this run "
+                       f"failed: {exc}. Their stored verdict is still the old one — re-save this run "
+                       "or correct it from QC History.")
+
     st.toast("Saved to QC log.", icon="✅")
+    st.success("Saved. The verdict above is what was written to the QC log — read it before "
+               "moving on. The form clears for the next run.")
+    # The verdict must stay on screen, so the form is cleared on the NEXT
+    # rerun instead of immediately (see the top of this file).
+    st.session_state["qc_clear_entry_form"] = True
