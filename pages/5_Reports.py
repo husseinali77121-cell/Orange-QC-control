@@ -61,7 +61,8 @@ if report_type.startswith("Monthly"):
     m1, m2 = st.columns(2)
     month_start = m1.selectbox("Month", month_options, index=1,
                                format_func=lambda x: x.strftime("%B %Y"))
-    m_branch = m2.selectbox("Branch", auth.get_branches(), key="monthly_branch")
+    m_branch = m2.selectbox("Branch", auth.get_branches(), index=auth.branch_index(),
+                            key="monthly_branch")
     m3, m4 = st.columns(2)
     sigma_months = m3.slider("CV / bias / Sigma window (months, ending with this month)", 1, 12, 6,
                              help="With one control a month, a single month is too few points. "
@@ -80,9 +81,14 @@ if report_type.startswith("Monthly"):
     if st.button("📄 Generate monthly PDF", type="primary"):
         month_key = month_start.strftime("%Y-%m")
         anchor = month_start.isoformat()
-        month_recs = [r for r in data_manager.load_qc_records(month_key)]
-        sigma_recs = data_manager.load_qc_records_range(data_manager.last_n_months(sigma_months, anchor))
-        trend_recs = data_manager.load_qc_records_range(data_manager.last_n_months(trend_months, anchor))
+        month_recs = data_manager.load_qc_records(month_key)
+        # The Sigma window and the trend window overlap; load each month file
+        # once instead of downloading the overlap twice.
+        sigma_window = data_manager.last_n_months(sigma_months, anchor)
+        trend_window = data_manager.last_n_months(trend_months, anchor)
+        pool = data_manager.load_qc_records_by_month(sorted(set(sigma_window) | set(trend_window)))
+        sigma_recs = [r for m in sigma_window for r in pool.get(m, [])]
+        trend_recs = [r for m in trend_window for r in pool.get(m, [])]
 
         rows = build_level_summaries(defs, month_recs, branch=m_branch,
                                      trend_records=trend_recs, sigma_records=sigma_recs)
@@ -134,7 +140,7 @@ c3, c4 = st.columns(2)
 date_from = c3.date_input("From", value=dt.date.today().replace(day=1))
 date_to = c4.date_input("To", value=dt.date.today())
 
-branch = st.selectbox("Branch", auth.get_branches(),
+branch = st.selectbox("Branch", auth.get_branches(), index=auth.branch_index(),
                        help="A signed report covers one branch's QC — pick the branch this "
                             "report is for.")
 chart_mode = st.radio(
@@ -165,7 +171,14 @@ if st.button("📄 Generate PDF", type="primary"):
         st.stop()
 
     lvl = td.levels[level_id]
-    latest_version = lvl.active_version()
+    # Same fallback as the Levey-Jennings page: a report must still print when
+    # no lot is active TODAY (e.g. every lot is dated in the future), using the
+    # lot the printed results were scored against instead of crashing.
+    latest_version = lvl.reference_version(fallback_records=raw)
+    if latest_version is None:
+        ref_lot, ref_mean, ref_sd = raw[-1]["lot_number"], raw[-1]["mean_used"], raw[-1]["sd_used"]
+    else:
+        ref_lot, ref_mean, ref_sd = latest_version.lot_number, latest_version.mean, latest_version.sd
     spans_multiple_lots = len({(r["mean_used"], r["sd_used"]) for r in raw}) > 1
     if spans_multiple_lots and chart_mode == "Raw result units":
         st.warning("⚠️ This range spans more than one control lot — the raw-unit chart in the "
@@ -186,7 +199,7 @@ if st.button("📄 Generate PDF", type="primary"):
     if chart_mode.startswith("Standardized"):
         chart_png = build_lj_matplotlib_zscore(points_for_chart, title=title)
     else:
-        chart_png = build_lj_matplotlib(points_for_chart, latest_version.mean, latest_version.sd, title=title)
+        chart_png = build_lj_matplotlib(points_for_chart, ref_mean, ref_sd, title=title)
 
     # Not all runs in range necessarily used the same extended_rules
     # setting — reflect that honestly in the report instead of assuming.
@@ -199,7 +212,7 @@ if st.button("📄 Generate PDF", type="primary"):
     pdf_bytes = generate_qc_summary_pdf(
         lab_name=lab_name, branch=branch,
         test_name=td.test_name, unit=td.unit, control_name=lvl.control_name,
-        lot_number=latest_version.lot_number, mean=latest_version.mean, sd=latest_version.sd,
+        lot_number=ref_lot, mean=ref_mean, sd=ref_sd,
         date_range=f"{date_from.isoformat()} → {date_to.isoformat()}",
         records=points_for_chart, chart_png_bytes=chart_png,
         prepared_by=prepared_by, director_name=director_name,
