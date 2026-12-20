@@ -135,11 +135,15 @@ else:
             "closed_at": now if status == "closed" else existing_capa.get("closed_at", ""),
         }
         yyyymm = rec["date"][:7]
-        data_manager.update_qc_record(
-            yyyymm, rec["id"], {"capa": capa},
-            commit_message=f"CAPA update: {rec['test_name']} {rec['date']} run {rec['run_number']} -> {status}",
-            actor=auth.current_operator(),
-        )
+        try:
+            data_manager.update_qc_record(
+                yyyymm, rec["id"], {"capa": capa},
+                commit_message=f"CAPA update: {rec['test_name']} {rec['date']} run {rec['run_number']} -> {status}",
+                actor=auth.current_operator(),
+            )
+        except Exception as exc:
+            st.error(f"⛔ The investigation was NOT saved: {exc}")
+            st.stop()
         st.success("Investigation saved.")
         st.rerun()
 
@@ -178,13 +182,19 @@ with st.expander("Open (admin password required)"):
         target = opts[pick]
         action = st.radio("Action", ["Correct the value", "Delete this result"], horizontal=True,
                           key="fix_action")
-        reason = st.text_input("Reason (required)", key="fix_reason")
+        # Keyed per record: with one shared key, a reason typed for record A
+        # stayed in the box when record B was selected, and the confirmation
+        # checkbox stayed ticked — so B could be changed (or deleted) with A's
+        # reason and without anyone confirming B.
+        reason = st.text_input("Reason (required)", key=f"fix_reason_{target['id']}")
 
         if action == "Correct the value":
             new_val = st.number_input("Correct result", value=float(target["result"]), step=0.01,
                                       format="%.3f", key=f"fix_val_{target['id']}")
-            confirm = st.checkbox(f"I confirm changing {target['result']:g} → {new_val:g}", key="fix_ok")
-            if st.button("💾 Save correction", disabled=not (confirm and reason.strip()), key="fix_save"):
+            confirm = st.checkbox(f"I confirm changing {target['result']:g} → {new_val:g}",
+                                   key=f"fix_ok_{target['id']}")
+            if st.button("💾 Save correction", disabled=not (confirm and reason.strip()),
+                         key=f"fix_save_{target['id']}"):
                 month = target["date"][:7]
                 same_run = [r for r in data_manager.load_qc_records(month)
                             if r["test_id"] == target["test_id"] and r["branch"] == target["branch"]
@@ -209,24 +219,32 @@ with st.expander("Open (admin password required)"):
                         patch["result"] = new_val
                         patch["correction_reason"] = reason.strip()
                     patches[r["id"]] = patch
-                data_manager.update_qc_records(
-                    month, patches,
-                    commit_message=(f"QC correction: {target['test_name']} {target['date']} run "
-                                    f"{target['run_number']} {target['control_name']} "
-                                    f"{target['result']:g} -> {new_val:g}"),
-                    actor=auth.current_operator())
+                try:
+                    data_manager.update_qc_records(
+                        month, patches,
+                        commit_message=(f"QC correction: {target['test_name']} {target['date']} run "
+                                        f"{target['run_number']} {target['control_name']} "
+                                        f"{target['result']:g} -> {new_val:g}"),
+                        actor=auth.current_operator())
+                except Exception as exc:
+                    st.error(f"⛔ The correction was NOT saved: {exc}")
+                    st.stop()
                 st.toast(f"Corrected. New verdict for this level: "
                          f"{verdicts[target['level_id']]['overall_status'].upper()}.", icon="✅")
                 st.rerun()
         else:
             confirm = st.checkbox("I confirm deleting this result (it is kept in the deleted-records log)",
-                                  key="del_ok")
+                                  key=f"del_ok_{target['id']}")
             if st.button("🗑️ Delete result", type="primary", disabled=not (confirm and reason.strip()),
-                         key="del_go"):
-                data_manager.delete_qc_record(
-                    target["date"][:7], target["id"], reason.strip(),
-                    commit_message=(f"QC delete: {target['test_name']} {target['date']} run "
-                                    f"{target['run_number']} {target['control_name']}"),
-                    actor=auth.current_operator())
+                         key=f"del_go_{target['id']}"):
+                try:
+                    data_manager.delete_qc_record(
+                        target["date"][:7], target["id"], reason.strip(),
+                        commit_message=(f"QC delete: {target['test_name']} {target['date']} run "
+                                        f"{target['run_number']} {target['control_name']}"),
+                        actor=auth.current_operator())
+                except Exception as exc:
+                    st.error(f"⛔ The delete was NOT saved: {exc}")
+                    st.stop()
                 st.toast("Deleted.", icon="🗑️")
                 st.rerun()
