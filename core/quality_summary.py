@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from core.models import TestDefinition
+from core.run_assembly import run_key
 from core.sigma import SigmaResult, compute_sigma_for_level
 from core.trend_monitor import TrendSummary, summarize
 
@@ -43,6 +44,11 @@ class LevelSummary:
     trend: TrendSummary
     z_scores: List[float] = field(default_factory=list)
     dates: List[str] = field(default_factory=list)
+    # Distinct run identities covered by this level in the reported period.
+    # A two-level run appears in two summaries but is ONE run — see
+    # core.run_assembly.count_runs() and the monthly PDF header.
+    run_keys: List[str] = field(default_factory=list)
+    rejected_run_keys: List[str] = field(default_factory=list)
 
 
 def _z(r: Dict[str, Any]) -> float:
@@ -124,5 +130,8 @@ def build_level_summaries(
                 trend=summarize(zs),
                 z_scores=zs,
                 dates=[r["date"] for r in hist],
+                run_keys=sorted({run_key(test_id, r["date"], r["run_number"]) for r in recs}),
+                rejected_run_keys=sorted({run_key(test_id, r["date"], r["run_number"])
+                                          for r in recs if r.get("overall_status") == "reject"}),
             ))
     return out
