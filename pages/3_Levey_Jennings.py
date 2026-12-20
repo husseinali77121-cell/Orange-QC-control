@@ -54,7 +54,7 @@ level_id = c2.selectbox("Control level", list(td.levels.keys()),
                          format_func=lambda k: td.levels[k].control_name)
 n_months_back = c3.slider("Months of history", 1, 12, 3)
 
-branch_filter = st.selectbox("Branch", auth.get_branches())
+branch_filter = st.selectbox("Branch", auth.get_branches(), index=auth.branch_index())
 
 months = data_manager.last_n_months(n_months_back, dt.date.today().isoformat())
 raw = data_manager.load_qc_records_range(months)
@@ -66,7 +66,15 @@ if not raw:
     st.stop()
 
 lvl = td.levels[level_id]
-latest_version = lvl.active_version()
+# Reference lot for the raw-unit bands. `active_version()` alone used to be
+# read here and could be None (no lot effective today), which crashed the page
+# with AttributeError; reference_version() falls back to the lot the plotted
+# records were actually scored against.
+latest_version = lvl.reference_version(fallback_records=raw)
+if latest_version is None:
+    st.error("No control lot is configured for this level, so no reference bands can be drawn. "
+             "Add one in **Test Setup → New lot**.")
+    st.stop()
 spans_multiple_lots = len({(r["mean_used"], r["sd_used"]) for r in raw}) > 1
 
 chart_mode = st.radio(
