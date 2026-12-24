@@ -160,3 +160,40 @@ def test_reads_are_not_repeated_on_every_click_but_a_save_shows_at_once(github, 
     assert len(n) == 1
     dm.append_qc_records("2026-12", [rec("a", "l1", 100, "2026-12-01")], "m")
     assert len(dm.load_qc_records("2026-12")) == 1
+
+
+def test_no_connection_is_a_plain_message(github, monkeypatch):
+    def down(*a, **k):
+        raise dm.requests.ConnectionError("dns")
+    monkeypatch.setattr(dm.requests, "get", down)
+    with pytest.raises(dm.StorageError, match="مفيش اتصال"):
+        dm._gh_get_file("x")
+    shown = []
+
+    class Stop(BaseException):
+        pass
+
+    def stop():
+        raise Stop
+
+    monkeypatch.setattr(dm.st, "error", shown.append)
+    monkeypatch.setattr(dm.st, "stop", stop)
+    with pytest.raises(Stop):
+        dm.load_qc_records("2026-12")
+    assert "مفيش اتصال" in shown[0]
+
+
+def test_a_save_that_timed_out_is_not_called_unsaved(github, monkeypatch):
+    monkeypatch.setattr(dm.requests, "get", lambda *a, **k: _Resp(404))
+
+    def slow(*a, **k):
+        raise dm.requests.Timeout("t")
+    monkeypatch.setattr(dm.requests, "put", slow)
+    with pytest.raises(dm.StorageError, match="مش مؤكد"):
+        dm.append_qc_records("2026-12", [rec("a", "l1", 100, "2026-12-01")], "m")
+
+
+def test_expired_token_is_named(github, monkeypatch):
+    monkeypatch.setattr(dm.requests, "get", lambda *a, **k: _Resp(401))
+    with pytest.raises(dm.StorageError, match="التوكن"):
+        dm._gh_get_file("x")

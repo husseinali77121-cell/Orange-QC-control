@@ -129,7 +129,7 @@ with tab_new:
                 data_manager.save_test_definition(td.to_dict(), commit_message=f"Add test: {test_name}")
             except Exception as exc:
                 st.error(f"⛔ Not saved — the storage write failed: {exc}\n\n"
-                         "Nothing was written. Check the connection/secrets and try again.")
+                         "Reload the page to see whether it was stored, then try again.")
                 st.stop()
             st.success(f"Saved **{test_name}** with {n_levels} control level(s).")
             st.rerun()

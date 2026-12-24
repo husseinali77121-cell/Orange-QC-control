@@ -32,6 +32,7 @@ deployed on Streamlit Community Cloud.
 - **Limits:** a result exactly on ±1/2/3SD no longer violates the rule (engine 1.3.0). Saved verdicts are not changed.
 - **History:** deleting one level re-judges the other level of that run; after a correction or a delete, later runs whose verdict would now differ are listed (never changed).
 - **Storage:** month files above 1 MB open; two phones saving at the same moment neither lose a result nor store the same run twice; reads are cached for 60 seconds, and refreshed on Evaluate & Save.
+- **Connection:** no internet or a refused token shows a plain Arabic message instead of a traceback (replaces PR #3).
 - **Clock:** dates and saved times are Cairo time (the server runs on UTC).
 - **Sigma & trends:** two lots with the same mean/SD are no longer mixed; an alert names the side of the latest shift; no CLIA suggestion for CA 125, CK-MB, urine tests; amylase, CK, LDH and magnesium added.
 
@@ -199,7 +200,7 @@ the Z-scores (and therefore the rule verdicts) of past runs.
 `active_version()` returns `None` (not a wrong future lot) if nothing was
 effective yet on the requested date.
 
-Validated with **167 tests** in `tests/` (pure logic, the PDF byte output, and
+Validated with **170 tests** in `tests/` (pure logic, the PDF byte output, and
 all seven pages executed through `streamlit.testing.AppTest`), all passing.
 
 ## 3. Running it

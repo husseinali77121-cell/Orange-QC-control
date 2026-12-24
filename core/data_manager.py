@@ -90,22 +90,46 @@ def _branch() -> str:
 # Low-level GitHub Contents API helpers
 # ---------------------------------------------------------------------------
 
+class StorageError(RuntimeError):
+    """GitHub could not be reached, or refused the request; the text says why."""
+
+
+def _call(method: str, url: str, **kw) -> requests.Response:
+    """One GitHub request. No connection -> StorageError in plain words."""
+    try:
+        return getattr(requests, method)(url, **kw)
+    except requests.RequestException as e:
+        # A save that timed out may still have reached GitHub, so never say "not saved".
+        raise StorageError("مفيش اتصال بـGitHub دلوقتي" + (
+            " – مش مؤكد إن الحفظ تم، راجع QC History قبل ما تعيد" if method == "put" else "")) from e
+
+
+def _check(resp) -> None:
+    code = resp.status_code
+    if code < 400:
+        return
+    why = {401: "التوكن منتهي أو غلط (github_token في الـSecrets)",
+           403: "GitHub رفض الدخول: صلاحية التوكن، أو عدد الطلبات زاد (جرّب بعد دقايق)",
+           429: "عدد الطلبات على GitHub زاد، جرّب بعد دقايق"}.get(code, f"GitHub رد بخطأ {code}")
+    raise StorageError(why)
+
+
 def _gh_get_file(path: str) -> Optional[Dict[str, Any]]:
     """Returns {"content": dict_or_list, "sha": str} or None if the file doesn't exist yet."""
     url = f"{GITHUB_API}/repos/{_repo()}/contents/{path}"
-    resp = requests.get(url, headers=_headers(), params={"ref": _branch()}, timeout=15)
+    resp = _call("get", url, headers=_headers(), params={"ref": _branch()}, timeout=15)
     if resp.status_code == 404:
         return None
-    resp.raise_for_status()
+    _check(resp)
     payload = resp.json()
     if payload.get("content"):
         raw = base64.b64decode(payload["content"]).decode("utf-8")
     else:
         # Above 1 MB the Contents API answers with an EMPTY content (about 1,000 results in a
         # month): every page then failed to open. Ask for the same file as raw text.
-        big = requests.get(url, headers={**_headers(), "Accept": "application/vnd.github.raw+json"},
+        big = _call("get", url, headers={**_headers(), "Accept": "application/vnd.github.raw+json"},
                            params={"ref": _branch()}, timeout=30)
-        big.raise_for_status()
+        _check(big)
         raw = big.content.decode("utf-8")
     return {"content": json.loads(raw), "sha": payload["sha"]}
 
@@ -119,11 +143,11 @@ def _gh_put_file(path: str, data: Any, message: str, sha: Optional[str]) -> None
     }
     if sha:
         body["sha"] = sha
-    resp = requests.put(url, headers=_headers(), json=body, timeout=15)
+    resp = _call("put", url, headers=_headers(), json=body, timeout=15)
     # 422 = the file was created by someone else since it was read (no sha sent)
     if resp.status_code == 409 or (resp.status_code == 422 and not sha):
         raise _ConflictError()
-    resp.raise_for_status()
+    _check(resp)
 
 
 class _ConflictError(Exception):
@@ -144,7 +168,11 @@ def refresh_reads() -> None:
 def _gh_read_or_default(path: str, default: Any) -> Any:
     # For DISPLAY only: every tick or typed number on a page re-read all the month files.
     # Writing never uses this copy (_gh_write_with_retry fetches a fresh one).
-    got = _gh_get_cached(_repo(), _branch(), path)
+    try:
+        got = _gh_get_cached(_repo(), _branch(), path)
+    except StorageError as exc:
+        st.error(f"⛔ البيانات مش قادرة تتفتح: {exc}")
+        st.stop()
     return got["content"] if got else default
 
 
@@ -171,7 +199,7 @@ def _gh_write_with_retry(path: str, mutate_fn, message: str, max_retries: int = 
             last_err = e
             time.sleep(0.4 * (attempt + 1))
             continue
-    raise RuntimeError(f"Could not write {path} after {max_retries} retries (conflicts).") from last_err
+    raise StorageError(f"Could not write {path} after {max_retries} retries (conflicts).") from last_err
 
 
 # ---------------------------------------------------------------------------

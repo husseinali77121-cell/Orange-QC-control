@@ -240,8 +240,8 @@ if submitted:
             commit_message=f"QC entry: {td.test_name} run {run_number} on {run_date.isoformat()} ({branch})"
         )
     except Exception as exc:
-        st.error(f"⛔ NOT SAVED — the storage write failed: {exc}\n\n"
-                 "The verdict above was computed but nothing was written to the QC log. "
+        st.error(f"⛔ The save did not complete: {exc}\n\n"
+                 "The verdict above may not be in the QC log: check QC History first. "
                  "Try again; if it keeps failing, check the GitHub token / data repo in the app secrets.")
         st.stop()
 
