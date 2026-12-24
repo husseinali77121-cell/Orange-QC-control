@@ -1,4 +1,4 @@
-streamlit>=1.38
+streamlit>=1.50,<1.66   # 1.65 is the last version tested
 plotly>=5.22
 matplotlib>=3.8
 fpdf2>=2.7.6,<3

@@ -109,7 +109,7 @@ if chart_mode.startswith("Standardized"):
 else:
     fig = build_lj_plotly(points, latest_version.mean, latest_version.sd,
                            title=f"{td.test_name} — {lvl.control_name}")
-st.plotly_chart(fig, use_container_width=True)
+st.plotly_chart(fig, width="stretch")
 
 n_reject = sum(1 for p in points if p["status"] == "reject")
 n_warn = sum(1 for p in points if p["status"] == "warning")

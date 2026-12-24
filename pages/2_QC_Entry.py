@@ -116,7 +116,7 @@ for level_id, lvl in td.levels.items():
     if include:
         level_values[level_id] = (val, version)
 
-submitted = st.button("🔎 Evaluate & Save", type="primary", use_container_width=True,
+submitted = st.button("🔎 Evaluate & Save", type="primary", width="stretch",
                       on_click=data_manager.refresh_reads)
 
 if submitted:
