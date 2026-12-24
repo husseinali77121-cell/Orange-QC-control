@@ -88,7 +88,7 @@ for r in rows:
         "Trend": TREND_ICON.get(r.trend.status, r.trend.status),
         "Rejects": r.n_reject,
     })
-st.dataframe(pd.DataFrame(table), use_container_width=True, hide_index=True)
+st.dataframe(pd.DataFrame(table), width="stretch", hide_index=True)
 st.caption("* CV from the configured Mean/SD (too few results to measure it). "
            "Sigma with fewer than 20 points is preliminary.")
 
@@ -123,4 +123,4 @@ for note in r.trend.notes:
     st.caption(f"• {note}")
 if r.trend.ewma is not None:
     st.plotly_chart(build_trend_plotly(r.trend, r.dates, title=labels[pick]),
-                    use_container_width=True)
+                    width="stretch")

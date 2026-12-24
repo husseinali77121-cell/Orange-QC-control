@@ -86,7 +86,7 @@ def highlight(row):
     return [f"background-color: {color}"] * len(row)
 
 
-st.dataframe(df.style.apply(highlight, axis=1), use_container_width=True, hide_index=True, height=420)
+st.dataframe(df.style.apply(highlight, axis=1), width="stretch", hide_index=True, height=420)
 st.download_button("⬇️ Export as CSV", df.to_csv(index=False).encode("utf-8-sig"),
                     file_name=f"orange_lab_qc_history_{date_from}_{date_to}.csv")
 
