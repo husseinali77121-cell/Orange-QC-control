@@ -61,7 +61,7 @@ def test_2_2s_within_run_not_triggered_when_opposite_sides():
 
 def test_r_4s_reject():
     new = [
-        pt("level_1", "2026-08-19", 1, 106, 100, 3),   # z=+2.0
+        pt("level_1", "2026-08-19", 1, 106.5, 100, 3),   # z=+2.17
         pt("level_2", "2026-08-19", 1, 178, 200, 10),  # z=-2.2
     ]
     ev = evaluate_run(new, history=[])

@@ -21,12 +21,14 @@ import datetime as dt
 
 import streamlit as st
 
+from core.date_utils import lab_today
 from core import auth, data_manager
 from core.models import TestDefinition
 from core.westgard_engine import rule_display_name
 from core.charts import build_lj_matplotlib, build_lj_matplotlib_zscore
 from core.pdf_report import generate_qc_summary_pdf, generate_monthly_qc_pdf
 from core.quality_summary import build_level_summaries
+from core.run_assembly import count_runs
 from core.text_sanitize import has_non_latin_text
 
 st.set_page_config(page_title="Reports — Orange Lab QC", page_icon="🖨️", layout="wide")
@@ -49,7 +51,7 @@ report_type = st.radio("Report type", ["Monthly report (all tests)", "Single tes
 # Monthly report — every test/level for one branch and one month
 # ---------------------------------------------------------------------------
 if report_type.startswith("Monthly"):
-    today = dt.date.today()
+    today = lab_today()
     first_this_month = today.replace(day=1)
     last_month = (first_this_month - dt.timedelta(days=1)).replace(day=1)
     month_options = [first_this_month]
@@ -117,7 +119,7 @@ if report_type.startswith("Monthly"):
             prepared_by=auth.current_operator(),
             signer_1_title=signer_1, signer_2_title=signer_2,
         )
-        st.success(f"Monthly report ready — {sum(r.n_runs for r in rows)} runs, "
+        st.success(f"Monthly report ready — {count_runs(rows)['runs']} runs, "
                    f"{len(rows)} control levels.")
         st.download_button(
             "⬇️ Download monthly PDF", data=pdf_bytes,
@@ -137,8 +139,8 @@ level_id = c2.selectbox("Control level", list(td.levels.keys()),
                          format_func=lambda k: td.levels[k].control_name)
 
 c3, c4 = st.columns(2)
-date_from = c3.date_input("From", value=dt.date.today().replace(day=1))
-date_to = c4.date_input("To", value=dt.date.today())
+date_from = c3.date_input("From", value=lab_today().replace(day=1))
+date_to = c4.date_input("To", value=lab_today())
 
 branch = st.selectbox("Branch", auth.get_branches(), index=auth.branch_index(),
                        help="A signed report covers one branch's QC — pick the branch this "

@@ -25,10 +25,10 @@ Fixed after review (this was the most important logic bug found):
   reference bands.
 """
 
-import datetime as dt
 
 import streamlit as st
 
+from core.date_utils import lab_today
 from core import auth, data_manager
 from core.models import TestDefinition
 from core.westgard_engine import rule_display_name
@@ -56,7 +56,7 @@ n_months_back = c3.slider("Months of history", 1, 12, 3)
 
 branch_filter = st.selectbox("Branch", auth.get_branches(), index=auth.branch_index())
 
-months = data_manager.last_n_months(n_months_back, dt.date.today().isoformat())
+months = data_manager.last_n_months(n_months_back, lab_today().isoformat())
 raw = data_manager.load_qc_records_range(months)
 raw = [r for r in raw if r["test_id"] == test_id and r["level_id"] == level_id and r["branch"] == branch_filter]
 raw.sort(key=lambda r: (r["date"], r["run_number"]))

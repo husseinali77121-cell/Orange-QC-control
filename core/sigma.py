@@ -63,6 +63,10 @@ CLIA_2024_SUGGESTIONS: Dict[str, Dict] = {
     "uric_acid":     {"label": "Uric acid",        "pct": 10.0, "abs_value": None, "abs_unit": ""},
     "crp":           {"label": "CRP (hs)",         "pct": 30.0, "abs_value": 1.0,  "abs_unit": "mg/L"},
     "ferritin":      {"label": "Ferritin",         "pct": 20.0, "abs_value": None, "abs_unit": ""},
+    "amylase":       {"label": "Amylase",          "pct": 20.0, "abs_value": None, "abs_unit": ""},
+    "ck":            {"label": "CK (total)",       "pct": 20.0, "abs_value": None, "abs_unit": ""},
+    "ldh":           {"label": "LDH",              "pct": 15.0, "abs_value": None, "abs_unit": ""},
+    "magnesium":     {"label": "Magnesium",        "pct": 15.0, "abs_value": None, "abs_unit": ""},
 }
 
 _ALIASES = {
@@ -91,6 +95,10 @@ _ALIASES = {
     "uric_acid": ["uric"],
     "crp": ["crp"],
     "ferritin": ["ferritin"],
+    "amylase": ["amylase"],
+    "ck": ["ck", "cpk", "creatine kinase"],
+    "ldh": ["ldh", "lactate dehydrogenase"],
+    "magnesium": ["magnesium", "mg"],
 }
 
 def suggest_clia_tea(test_name: str) -> Optional[Dict]:
@@ -102,6 +110,10 @@ def suggest_clia_tea(test_name: str) -> Optional[Dict]:
     if not name:
         return None
     if "direct" in name or "bili d" in name or "d.bil" in name:
+        return None
+    # "CA 125" / "CA 19-9" are tumour markers, not calcium; urine albumin is not serum albumin
+    if re.search(r"(?<![a-z])ca[ -]?\d", name) or "micro" in name \
+            or re.search(r"(?<![a-z])(mb|tibc|uibc|urine|csf)(?![a-z])", name):
         return None
     for key, aliases in _ALIASES.items():
         for a in aliases:

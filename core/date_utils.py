@@ -8,7 +8,22 @@ version of this logic, which risked drifting out of sync (e.g. one page
 using a fixed 3-month window while another used a proper range).
 """
 
+import datetime as dt
 from typing import List
+from zoneinfo import ZoneInfo
+
+LAB_TZ = ZoneInfo("Africa/Cairo")
+
+
+def lab_now() -> dt.datetime:
+    """Cairo wall clock, without an offset (the format already stored). The cloud
+    server runs on UTC, so saved times were 2-3 hours early and after midnight
+    "today" was still yesterday."""
+    return dt.datetime.now(LAB_TZ).replace(tzinfo=None)
+
+
+def lab_today() -> dt.date:
+    return lab_now().date()
 
 
 def last_n_months(n: int, from_date: str) -> List[str]:

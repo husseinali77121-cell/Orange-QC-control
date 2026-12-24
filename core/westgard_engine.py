@@ -27,7 +27,7 @@ from core.models import QCPoint
 # verdict. Stored on every QCRecord so historical results stay auditable
 # even if the rule set is revised later (see review point P1 "rule
 # configuration not stored with the record").
-ENGINE_VERSION = "1.2.0"   # 1.2.0: R-4s = one level >+2SD AND another <-2SD; 4-1s/10x also across levels; history strictly before the run
+ENGINE_VERSION = "1.3.0"   # 1.3.0: a result ON a limit does not violate it; 1.2.0: R-4s = one level >+2SD AND another <-2SD; 4-1s/10x also across levels; history strictly before the run
 
 
 # ---------------------------------------------------------------------------
@@ -202,6 +202,13 @@ class RunEvaluation:
         return "IN CONTROL"
 
 
+def beyond(z: float, limit: float) -> bool:
+    """Westgard's rules are written "exceeds the limit": a control lying exactly on
+    mean +/- 2SD or 3SD is inside it. The tolerance absorbs binary rounding, so
+    0.9 against 0.6 +/- 0.1 is exactly 3SD and not 3.0000000000000004."""
+    return abs(z) > limit + 1e-9
+
+
 def _same_side(z_values: List[float]) -> bool:
     """True if all z-scores are on the same side of the mean (all >0 or all <0)."""
     if not z_values:
@@ -283,7 +290,7 @@ def evaluate_run(
             za, zb = a.z, b.z
 
             # 2_2s within-run: both beyond 2SD, same side
-            if abs(za) >= 2 and abs(zb) >= 2 and _same_side([za, zb]):
+            if beyond(za, 2) and beyond(zb, 2) and _same_side([za, zb]):
                 violations.append(_make_violation(
                     "2_2s_within_run", "within_run", [a.level_id, b.level_id]
                 ))
@@ -291,7 +298,7 @@ def evaluate_run(
 
             # R_4s: one level above +2SD and the other below -2SD in the SAME run
             # (not just a 4SD range: +2.5 / -1.6 is NOT an R-4s violation)
-            if (za >= 2 and zb <= -2) or (za <= -2 and zb >= 2):
+            if beyond(za, 2) and beyond(zb, 2) and (za > 0) != (zb > 0):
                 violations.append(_make_violation(
                     "r_4s", "within_run", [a.level_id, b.level_id]
                 ))
@@ -314,19 +321,19 @@ def evaluate_run(
         level_has_reject = False
 
         # 1_3s
-        if abs(np.z) >= 3:
+        if beyond(np.z, 3):
             violations.append(_make_violation("1_3s", "across_run", [np.level_id]))
             level_has_reject = True
 
         # 2_2s across-run (last two points at this level)
         if len(series_z) >= 2:
             last_two = series_z[-2:]
-            if all(abs(z) >= 2 for z in last_two) and _same_side(last_two):
+            if all(beyond(z, 2) for z in last_two) and _same_side(last_two):
                 violations.append(_make_violation("2_2s_across_run", "across_run", [np.level_id]))
                 level_has_reject = True
 
         # 4_1s (last four points at this level)
-        if _consecutive_same_side(series_z, 4) and all(abs(z) >= 1 for z in series_z[-4:]):
+        if _consecutive_same_side(series_z, 4) and all(beyond(z, 1) for z in series_z[-4:]):
             violations.append(_make_violation("4_1s", "across_run", [np.level_id]))
             level_has_reject = True
 
@@ -355,7 +362,7 @@ def evaluate_run(
 
         # 1_2s — only report as its own (warning) entry if nothing else
         # already rejected this level, to avoid noisy duplicate output.
-        if np.level_id not in reject_levels_from_across_run and abs(np.z) >= 2:
+        if np.level_id not in reject_levels_from_across_run and beyond(np.z, 2):
             violations.append(_make_violation("1_2s", "across_run", [np.level_id]))
 
     # ---- 4-1s / 10x ACROSS LEVELS (Westgard: consecutive results of all
@@ -368,7 +375,7 @@ def evaluate_run(
         if len(window) < n or len({p.level_id for p in window}) < 2:
             continue          # a single-level window is the within-level rule above
         zs = [p.z for p in window]
-        if not _same_side(zs) or (need_1sd and not all(abs(z) >= 1 for z in zs)):
+        if not _same_side(zs) or (need_1sd and not all(beyond(z, 1) for z in zs)):
             continue
         if any(v.rule_id == same_level_rule for v in violations):
             continue          # already rejected by the same rule within one level

@@ -45,12 +45,12 @@ Otherwise the header falls back to a plain text wordmark. Drop your saved
 import os
 import tempfile
 from contextlib import contextmanager
-from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple
 
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
 
+from core.date_utils import lab_now
 from core.run_assembly import count_runs
 from core.text_sanitize import sanitize_for_unicode_font, sanitize_for_core_font, has_non_latin_text  # noqa: F401
 
@@ -154,7 +154,7 @@ class QCReportPDF(FPDF):
         self.sfont("", 7)
         self.set_text_color(120, 120, 120)
         self.cell(0, 6, self.safe(
-            f"Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} — "
+            f"Generated {lab_now().strftime('%Y-%m-%d %H:%M')} — "
             f"Orange Lab BK-280 QC Program — Page {self.page_no()}"
         ), align="C")
         self.set_text_color(0, 0, 0)

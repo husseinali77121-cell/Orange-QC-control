@@ -62,6 +62,9 @@ def test_github_mode_keeps_the_data_prefix(monkeypatch):
 
     monkeypatch.setattr(data_manager, "_github_configured", lambda: True)
     monkeypatch.setattr(data_manager, "_gh_get_file", fake_get)
+    monkeypatch.setattr(data_manager, "_repo", lambda: "o/r")
+    monkeypatch.setattr(data_manager, "_branch", lambda: "main")
+    data_manager.refresh_reads()
     monkeypatch.setattr(data_manager, "_gh_put_file", fake_put)
 
     data_manager.save_test_definition({"test_id": "glucose", "test_name": "Glucose",
