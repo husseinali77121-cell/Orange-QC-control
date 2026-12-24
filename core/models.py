@@ -21,9 +21,10 @@ Design notes
 """
 
 from dataclasses import dataclass, field, fields, asdict
-from datetime import datetime, date
 from typing import Optional, List, Dict, Any
 import uuid
+
+from core.date_utils import lab_today
 
 
 # ---------------------------------------------------------------------------
@@ -74,7 +75,7 @@ class ControlLevel:
         """
         if not self.versions:
             return None
-        target = on_date or date.today().isoformat()
+        target = on_date or lab_today().isoformat()
         candidates = [v for v in self.versions if v.effective_from <= target]
         if not candidates:
             return None

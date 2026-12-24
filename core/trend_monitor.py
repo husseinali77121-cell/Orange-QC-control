@@ -126,7 +126,12 @@ def summarize(z_scores: List[float]) -> TrendSummary:
     c = cusum(z_scores)
     notes = []
     if e.last_signal or c.last_signal:
-        direction = (e.signal_direction if e.last_signal else None) or c.signal_direction
+        # the side of the LATEST point: signal_direction is the FIRST crossing, which can
+        # be an old high shift while the control is reading low now
+        if e.last_signal:
+            direction = "high" if e.values[-1] > 0 else "low"
+        else:
+            direction = "high" if c.c_plus[-1] > c.h else "low"
         side = "upward (results reading HIGH)" if direction == "high" else "downward (results reading LOW)"
         which = " + ".join(x for x, f in (("EWMA", e.last_signal), ("CUSUM", c.last_signal)) if f)
         return TrendSummary(

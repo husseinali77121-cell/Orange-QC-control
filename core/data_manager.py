@@ -35,7 +35,6 @@ Only JSON, base64-encoded for GitHub Contents API as required by GitHub.
 """
 
 import base64
-import datetime as dt
 import json
 import os
 import time
@@ -44,6 +43,7 @@ from typing import Any, Dict, List, Optional
 import requests
 import streamlit as st
 
+from core.date_utils import lab_now, lab_today
 from core.date_utils import last_n_months, months_between  # noqa: F401  (re-exported for pages)
 
 GITHUB_API = "https://api.github.com"
@@ -90,15 +90,47 @@ def _branch() -> str:
 # Low-level GitHub Contents API helpers
 # ---------------------------------------------------------------------------
 
+class StorageError(RuntimeError):
+    """GitHub could not be reached, or refused the request; the text says why."""
+
+
+def _call(method: str, url: str, **kw) -> requests.Response:
+    """One GitHub request. No connection -> StorageError in plain words."""
+    try:
+        return getattr(requests, method)(url, **kw)
+    except requests.RequestException as e:
+        # A save that timed out may still have reached GitHub, so never say "not saved".
+        raise StorageError("مفيش اتصال بـGitHub دلوقتي" + (
+            " – مش مؤكد إن الحفظ تم، راجع QC History قبل ما تعيد" if method == "put" else "")) from e
+
+
+def _check(resp) -> None:
+    code = resp.status_code
+    if code < 400:
+        return
+    why = {401: "التوكن منتهي أو غلط (github_token في الـSecrets)",
+           403: "GitHub رفض الدخول: صلاحية التوكن، أو عدد الطلبات زاد (جرّب بعد دقايق)",
+           429: "عدد الطلبات على GitHub زاد، جرّب بعد دقايق"}.get(code, f"GitHub رد بخطأ {code}")
+    raise StorageError(why)
+
+
 def _gh_get_file(path: str) -> Optional[Dict[str, Any]]:
     """Returns {"content": dict_or_list, "sha": str} or None if the file doesn't exist yet."""
     url = f"{GITHUB_API}/repos/{_repo()}/contents/{path}"
-    resp = requests.get(url, headers=_headers(), params={"ref": _branch()}, timeout=15)
+    resp = _call("get", url, headers=_headers(), params={"ref": _branch()}, timeout=15)
     if resp.status_code == 404:
         return None
-    resp.raise_for_status()
+    _check(resp)
     payload = resp.json()
-    raw = base64.b64decode(payload["content"]).decode("utf-8")
+    if payload.get("content"):
+        raw = base64.b64decode(payload["content"]).decode("utf-8")
+    else:
+        # Above 1 MB the Contents API answers with an EMPTY content (about 1,000 results in a
+        # month): every page then failed to open. Ask for the same file as raw text.
+        big = _call("get", url, headers={**_headers(), "Accept": "application/vnd.github.raw+json"},
+                           params={"ref": _branch()}, timeout=30)
+        _check(big)
+        raw = big.content.decode("utf-8")
     return {"content": json.loads(raw), "sha": payload["sha"]}
 
 
@@ -111,18 +143,36 @@ def _gh_put_file(path: str, data: Any, message: str, sha: Optional[str]) -> None
     }
     if sha:
         body["sha"] = sha
-    resp = requests.put(url, headers=_headers(), json=body, timeout=15)
-    if resp.status_code == 409:
+    resp = _call("put", url, headers=_headers(), json=body, timeout=15)
+    # 422 = the file was created by someone else since it was read (no sha sent)
+    if resp.status_code == 409 or (resp.status_code == 422 and not sha):
         raise _ConflictError()
-    resp.raise_for_status()
+    _check(resp)
 
 
 class _ConflictError(Exception):
     pass
 
 
+@st.cache_data(ttl=60, show_spinner=False, max_entries=60)
+def _gh_get_cached(repo: str, branch: str, path: str) -> Optional[Dict[str, Any]]:
+    return _gh_get_file(path)
+
+
+def refresh_reads() -> None:
+    """Forget cached reads. QC Entry calls it when "Evaluate & Save" is pressed, so the
+    verdict always sees what another phone saved a second ago."""
+    _gh_get_cached.clear()
+
+
 def _gh_read_or_default(path: str, default: Any) -> Any:
-    got = _gh_get_file(path)
+    # For DISPLAY only: every tick or typed number on a page re-read all the month files.
+    # Writing never uses this copy (_gh_write_with_retry fetches a fresh one).
+    try:
+        got = _gh_get_cached(_repo(), _branch(), path)
+    except StorageError as exc:
+        st.error(f"⛔ البيانات مش قادرة تتفتح: {exc}")
+        st.stop()
     return got["content"] if got else default
 
 
@@ -143,12 +193,13 @@ def _gh_write_with_retry(path: str, mutate_fn, message: str, max_retries: int = 
         new_content = mutate_fn(content)
         try:
             _gh_put_file(path, new_content, message, sha)
+            refresh_reads()
             return new_content
         except _ConflictError as e:
             last_err = e
             time.sleep(0.4 * (attempt + 1))
             continue
-    raise RuntimeError(f"Could not write {path} after {max_retries} retries (conflicts).") from last_err
+    raise StorageError(f"Could not write {path} after {max_retries} retries (conflicts).") from last_err
 
 
 # ---------------------------------------------------------------------------
@@ -240,12 +291,26 @@ def load_qc_records_by_month(months: List[str]) -> Dict[str, List[Dict[str, Any]
     return {m: load_qc_records(m) for m in dict.fromkeys(months)}
 
 
+class DuplicateRunError(RuntimeError):
+    """The same branch / test / date / run / level is already stored."""
+
+
+def _natural_key(r: Dict[str, Any]) -> tuple:
+    return (r.get("branch"), r.get("test_id"), r.get("date"), r.get("run_number"), r.get("level_id"))
+
+
 def append_qc_records(yyyymm: str, new_records: List[Dict[str, Any]], commit_message: str) -> None:
     path = _month_path(yyyymm)
 
     def mutate(content):
         content = content or {"records": []}
         content.setdefault("records", [])
+        # Checked again here, on the copy being written: two phones saving the same run at the
+        # same moment both pass the page's check, and the run was stored twice.
+        taken = {_natural_key(r) for r in content["records"]}
+        clash = [r.get("control_name", r["level_id"]) for r in new_records if _natural_key(r) in taken]
+        if clash:
+            raise DuplicateRunError(f"this run was just saved by someone else ({', '.join(clash)})")
         content["records"].extend(new_records)
         return content
 
@@ -279,7 +344,7 @@ def update_qc_record(
                     old_val = r.get(key)
                     if old_val != new_val:
                         audit.append({
-                            "timestamp": dt.datetime.now().isoformat(),
+                            "timestamp": lab_now().isoformat(),
                             "actor": actor,
                             "field": key,
                             "old_value": old_val,
@@ -339,7 +404,7 @@ def delete_qc_record(yyyymm: str, record_id: str, reason: str, commit_message: s
         content["records"] = keep
         for r in gone:
             content.setdefault("deleted_records", []).append({
-                "deleted_at": dt.datetime.now().isoformat(), "deleted_by": actor,
+                "deleted_at": lab_now().isoformat(), "deleted_by": actor,
                 "reason": reason, "record": r,
             })
         return content
@@ -360,7 +425,7 @@ def update_qc_records(yyyymm: str, patches: Dict[str, Dict[str, Any]], commit_me
 
     def mutate(content):
         content = content or {"records": []}
-        now = dt.datetime.now().isoformat()
+        now = lab_now().isoformat()
         for r in content.get("records", []):
             patch = patches.get(r["id"])
             if not patch:
@@ -412,7 +477,7 @@ def load_qc_history_for_level(
     backdated entry was judged against later results of the same month.)
     When `before_date` is None nothing is cut off (today's view).
     """
-    ref = before_date or dt.date.today().isoformat()
+    ref = before_date or lab_today().isoformat()
     collected: List[Dict[str, Any]] = []
     empty_streak = 0
 
@@ -452,7 +517,7 @@ def load_qc_history_for_levels(
     month files once per level. Each month is now read once and filtered per
     level. Per-level results are identical to the single-level loader.
     """
-    ref = before_date or dt.date.today().isoformat()
+    ref = before_date or lab_today().isoformat()
     collected: Dict[str, List[Dict[str, Any]]] = {lid: [] for lid in level_ids}
     empty_streak = 0
 

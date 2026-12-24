@@ -75,3 +75,39 @@ def count_runs(summaries: List[Any]) -> Dict[str, int]:
         all_runs.update(s.run_keys)
         rejected_runs.update(s.rejected_run_keys)
     return {"runs": len(all_runs), "rejected_runs": len(rejected_runs)}
+
+
+def verdicts_of_run(records: List[Dict[str, Any]], history: List[Dict[str, Any]],
+                     extended_rules: bool = False) -> Dict[str, Dict[str, Any]]:
+    """Verdict of each stored record of ONE run, judged again from scratch:
+    {record id: {"overall_status", "violated_rules"}}."""
+    from core.westgard_engine import evaluate_run, status_by_level
+    if not records:
+        return {}
+    ev = evaluate_run([point_from_record(r) for r in records],
+                      [point_from_record(h) for h in history], extended_rules=extended_rules)
+    by_level = status_by_level(ev, [r["level_id"] for r in records])
+    return {r["id"]: by_level[r["level_id"]] for r in records}
+
+
+def later_runs_affected(records: List[Dict[str, Any]], after_date: str, after_run: int) -> List[Dict[str, Any]]:
+    """Runs AFTER (date, run) whose saved verdict no longer matches the corrected history.
+
+    `records` = every record of one test and branch, as they stand after the correction.
+    Nothing is changed: a verdict already acted on stays as it was signed, and the
+    person who corrected the value is told which runs to look at again.
+    """
+    runs: Dict[tuple, List[Dict[str, Any]]] = {}
+    for r in records:
+        runs.setdefault((r["date"], int(r["run_number"])), []).append(r)
+    out = []
+    for key in sorted(k for k in runs if k > (after_date, int(after_run))):
+        recs = runs[key]
+        history = [h for k, hs in runs.items() if k < key for h in hs]
+        now = verdicts_of_run(recs, history, any(r.get("extended_rules_enabled") for r in recs))
+        changed = [r for r in recs if now[r["id"]]["overall_status"] != r.get("overall_status")]
+        if changed:
+            out.append({"date": key[0], "run_number": key[1],
+                        "was": sorted({r.get("overall_status", "") for r in changed}),
+                        "now": sorted({now[r["id"]]["overall_status"] for r in changed})})
+    return out

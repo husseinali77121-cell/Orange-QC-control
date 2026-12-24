@@ -56,6 +56,11 @@ def _z(r: Dict[str, Any]) -> float:
     return (r["result"] - r["mean_used"]) / sd if sd else 0.0
 
 
+def _lot(r: Dict[str, Any]):
+    """A lot is its number AND its limits: two lots can share a mean and SD."""
+    return (r.get("lot_number", ""), r["mean_used"], r["sd_used"])
+
+
 def build_level_summaries(
     test_defs: Dict[str, Dict[str, Any]],
     records: List[Dict[str, Any]],
@@ -102,8 +107,8 @@ def build_level_summaries(
 
             # current lot = the lot of the latest record we know about
             latest = max((x for x in (recs, hist, sig_recs) if x), key=lambda x: (x[-1]["date"], x[-1]["run_number"]))[-1]
-            lot_key = (latest["mean_used"], latest["sd_used"])
-            lot_recs = [r for r in sig_recs if (r["mean_used"], r["sd_used"]) == lot_key]
+            lot_key = _lot(latest)
+            lot_recs = [r for r in sig_recs if _lot(r) == lot_key]
 
             sig = compute_sigma_for_level(
                 results=[r["result"] for r in lot_recs],
@@ -115,7 +120,7 @@ def build_level_summaries(
             )
 
             if trend_current_lot_only:
-                hist = [r for r in hist if (r["mean_used"], r["sd_used"]) == lot_key]
+                hist = [r for r in hist if _lot(r) == lot_key]
             zs = [_z(r) for r in hist]
 
             out.append(LevelSummary(

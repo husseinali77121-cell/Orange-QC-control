@@ -8,11 +8,11 @@ Everything here is ADVISORY: it never changes a saved Westgard verdict.
 Accept/reject is still decided once, at QC Entry.
 """
 
-import datetime as dt
 
 import pandas as pd
 import streamlit as st
 
+from core.date_utils import lab_today
 from core import auth, data_manager
 from core.quality_summary import build_level_summaries
 from core.trend_charts import build_trend_plotly
@@ -44,7 +44,7 @@ trend_months = c3.slider("Trend history (months)", 3, 24, 12)
 current_lot_only = st.checkbox("Trend monitors: current lot only", value=True,
                                help="Recommended: restart EWMA/CUSUM when a new lot starts.")
 
-today = dt.date.today().isoformat()
+today = lab_today().isoformat()
 sigma_window = data_manager.last_n_months(sigma_months, today)
 trend_window = data_manager.last_n_months(trend_months, today)
 pool = data_manager.load_qc_records_by_month(sorted(set(sigma_window) | set(trend_window)))

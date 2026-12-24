@@ -21,10 +21,10 @@ Fixed after review:
     silently showing nothing.
 """
 
-import datetime as dt
 
 import streamlit as st
 
+from core.date_utils import lab_now, lab_today
 from core import auth, data_manager
 from core.models import TestDefinition, ControlLevel, LevelVersion
 from core.sigma import suggest_clia_tea
@@ -73,7 +73,7 @@ with tab_new:
                 level_inputs.append({"name": default_names[i], "lot": lot, "expiry": expiry,
                                       "mean": mean, "sd": sd})
 
-        effective_from = st.date_input("Effective from", value=dt.date.today())
+        effective_from = st.date_input("Effective from", value=lab_today())
         submitted = st.form_submit_button("Save test")
 
     if submitted:
@@ -123,13 +123,13 @@ with tab_new:
             td = TestDefinition(
                 test_id=test_id, test_name=test_name.strip(), unit=unit.strip(), method=method.strip(),
                 levels=levels, active=True,
-                created_at=dt.datetime.now().isoformat(), updated_at=dt.datetime.now().isoformat(),
+                created_at=lab_now().isoformat(), updated_at=lab_now().isoformat(),
             )
             try:
                 data_manager.save_test_definition(td.to_dict(), commit_message=f"Add test: {test_name}")
             except Exception as exc:
                 st.error(f"⛔ Not saved — the storage write failed: {exc}\n\n"
-                         "Nothing was written. Check the connection/secrets and try again.")
+                         "Reload the page to see whether it was stored, then try again.")
                 st.stop()
             st.success(f"Saved **{test_name}** with {n_levels} control level(s).")
             st.rerun()
@@ -165,7 +165,7 @@ with tab_edit:
             active_toggle = st.checkbox("Active", value=td.active, key=f"active_{test_id}")
             if active_toggle != td.active:
                 td.active = active_toggle
-                td.updated_at = dt.datetime.now().isoformat()
+                td.updated_at = lab_now().isoformat()
                 try:
                     data_manager.save_test_definition(
                         td.to_dict(), commit_message=f"Update active flag: {td.test_name}")
@@ -197,7 +197,7 @@ with tab_lot:
             expiry = c2.date_input("Expiry date", value=None)
             mean = c3.number_input("New mean", step=0.01, format="%.3f")
             sd = c4.number_input("New SD", step=0.001, format="%.4f")
-            eff = st.date_input("Effective from", value=dt.date.today())
+            eff = st.date_input("Effective from", value=lab_today())
             submitted_lot = st.form_submit_button("Add lot version")
 
         if submitted_lot:
@@ -219,7 +219,7 @@ with tab_lot:
                     expiry_date=expiry.isoformat() if expiry else None, mean=mean, sd=sd,
                 )
                 td.levels[level_id].versions.append(version)
-                td.updated_at = dt.datetime.now().isoformat()
+                td.updated_at = lab_now().isoformat()
                 try:
                     data_manager.save_test_definition(
                         td.to_dict(), commit_message=f"New lot for {td.test_name}/{level_id}: {lot}"
@@ -290,7 +290,7 @@ with tab_goals:
                 gtd.tea_source = tea_src.strip()
                 gtd.bias_percent = float(bias) if use_bias else None
                 gtd.bias_source = bias_src.strip() if use_bias else ""
-                gtd.updated_at = dt.datetime.now().isoformat()
+                gtd.updated_at = lab_now().isoformat()
                 try:
                     data_manager.save_test_definition(
                         gtd.to_dict(), commit_message=f"Quality goals for {gtd.test_name}"

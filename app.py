@@ -23,10 +23,10 @@ Fixed after review:
   (test_id, date, run_number) before counting anything.
 """
 
-import datetime as dt
 
 import streamlit as st
 
+from core.date_utils import lab_today
 from core import auth, data_manager
 from core.models import TestDefinition
 
@@ -56,7 +56,7 @@ if not defs:
 # Quick dashboard: current month's QC status across all tests, for this branch
 # ---------------------------------------------------------------------------
 
-today = dt.date.today()
+today = lab_today()
 yyyymm = today.strftime("%Y-%m")
 records = data_manager.load_qc_records(yyyymm)
 records = [r for r in records if r.get("branch") == auth.current_branch()]

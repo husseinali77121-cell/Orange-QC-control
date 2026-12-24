@@ -28,10 +28,10 @@ Fixed after review:
     against a lot that didn't exist yet on that date).
 """
 
-import datetime as dt
 
 import streamlit as st
 
+from core.date_utils import lab_now, lab_today
 from core import auth, data_manager
 from core.models import TestDefinition, QCRecord, QCPoint
 from core.run_assembly import merge_run_points
@@ -65,7 +65,7 @@ test_id = st.selectbox("Test", list(defs.keys()), format_func=lambda k: defs[k][
 td = TestDefinition.from_dict(defs[test_id])
 
 c1, c2 = st.columns(2)
-run_date = c1.date_input("Date", value=dt.date.today())
+run_date = c1.date_input("Date", value=lab_today())
 extended_rules = c2.checkbox("Apply extended rules (8x / 9x / 12x / 7T)", value=False,
                               help="Off by default — matches the classic 6-rule Westgard multirule. "
                                    "Turn on only if your QC SOP specifies it.")
@@ -116,13 +116,14 @@ for level_id, lvl in td.levels.items():
     if include:
         level_values[level_id] = (val, version)
 
-submitted = st.button("🔎 Evaluate & Save", type="primary", use_container_width=True)
+submitted = st.button("🔎 Evaluate & Save", type="primary", use_container_width=True,
+                      on_click=data_manager.refresh_reads)
 
 if submitted:
     if not level_values:
         st.error("Select at least one control level and enter a result.")
         st.stop()
-    if run_date > dt.date.today():
+    if run_date > lab_today():
         st.error(f"⛔ The date {run_date.isoformat()} is in the future. Nothing was saved — "
                  "pick today's date (a future-dated result would be read as history by later runs).")
         st.stop()
@@ -229,7 +230,7 @@ if submitted:
             violated_rules=verdicts[level_id]["violated_rules"],
             extended_rules_enabled=extended_rules,
             engine_version=ENGINE_VERSION,
-            timestamp=dt.datetime.now().isoformat(),
+            timestamp=lab_now().isoformat(),
         )
         records_to_save.append(rec.to_dict())
 
@@ -239,8 +240,8 @@ if submitted:
             commit_message=f"QC entry: {td.test_name} run {run_number} on {run_date.isoformat()} ({branch})"
         )
     except Exception as exc:
-        st.error(f"⛔ NOT SAVED — the storage write failed: {exc}\n\n"
-                 "The verdict above was computed but nothing was written to the QC log. "
+        st.error(f"⛔ The save did not complete: {exc}\n\n"
+                 "The verdict above may not be in the QC log: check QC History first. "
                  "Try again; if it keeps failing, check the GitHub token / data repo in the app secrets.")
         st.stop()
 

@@ -23,7 +23,9 @@ import datetime as dt
 import pandas as pd
 import streamlit as st
 
+from core.date_utils import lab_now, lab_today
 from core import auth, data_manager
+from core.run_assembly import later_runs_affected, verdicts_of_run
 
 st.set_page_config(page_title="QC History — Orange Lab QC", page_icon="📋", layout="wide")
 
@@ -36,8 +38,8 @@ st.title("📋 QC History")
 defs = data_manager.load_test_definitions().get("tests", {})
 
 c1, c2, c3, c4 = st.columns(4)
-date_from = c1.date_input("From", value=dt.date.today() - dt.timedelta(days=30))
-date_to = c2.date_input("To", value=dt.date.today())
+date_from = c1.date_input("From", value=lab_today() - dt.timedelta(days=30))
+date_to = c2.date_input("To", value=lab_today())
 test_filter = c3.selectbox("Test", ["All"] + list(defs.keys()),
                             format_func=lambda k: "All" if k == "All" else defs[k]["test_name"])
 status_filter = c4.selectbox("Status", ["All", "reject", "warning", "in_control"])
@@ -119,7 +121,7 @@ else:
         save_capa = st.form_submit_button("💾 Save investigation")
 
     if save_capa:
-        now = dt.datetime.now().isoformat()
+        now = lab_now().isoformat()
         capa = {
             "incident_id": existing_capa.get("incident_id", f"CAPA-{rec['id']}"),
             "status": status,
@@ -177,6 +179,24 @@ with st.expander("Open (admin password required)"):
             return (f"{r['date']} · run {r['run_number']} · {r['branch']} · {r['test_name']} / "
                     f"{r['control_name']} · result {r['result']:g} · {r['overall_status'].upper()}")
 
+        for _line in st.session_state.pop("fix_notice", []):
+            st.warning(_line)
+
+        def _tell_later_runs(rec):
+            """After a correction: which LATER runs were judged with the old value?"""
+            months_ = data_manager.months_between(
+                (dt.date.fromisoformat(rec["date"]) - dt.timedelta(days=365)).isoformat(),
+                lab_today().isoformat())
+            pool_ = [r for r in data_manager.load_qc_records_range(months_)
+                     if r["test_id"] == rec["test_id"] and r["branch"] == rec["branch"]]
+            hit = later_runs_affected(pool_, rec["date"], rec["run_number"])
+            if hit:
+                st.session_state["fix_notice"] = [
+                    "These later runs were judged with the old value; their saved verdict was NOT changed. "
+                    "Look at them again: " + "; ".join(
+                        f"{h['date']} run {h['run_number']} ({'/'.join(h['was'])} → {'/'.join(h['now'])})"
+                        for h in hit[:10])]
+
         opts = {_rlabel(r): r for r in records}
         pick = st.selectbox("Result", list(opts.keys()), key="fix_pick")
         target = opts[pick]
@@ -229,6 +249,7 @@ with st.expander("Open (admin password required)"):
                 except Exception as exc:
                     st.error(f"⛔ The correction was NOT saved: {exc}")
                     st.stop()
+                _tell_later_runs(target)
                 st.toast(f"Corrected. New verdict for this level: "
                          f"{verdicts[target['level_id']]['overall_status'].upper()}.", icon="✅")
                 st.rerun()
@@ -246,5 +267,31 @@ with st.expander("Open (admin password required)"):
                 except Exception as exc:
                     st.error(f"⛔ The delete was NOT saved: {exc}")
                     st.stop()
+                # the other level(s) of this run keep a verdict that included the deleted
+                # result (an R-4s or a within-run 2-2s): judge what is left again
+                month = target["date"][:7]
+                rest = [r for r in data_manager.load_qc_records(month)
+                        if r["test_id"] == target["test_id"] and r["branch"] == target["branch"]
+                        and r["date"] == target["date"] and r["run_number"] == target["run_number"]]
+                if rest:
+                    past = [h for recs in data_manager.load_qc_history_for_levels(
+                        test_id=target["test_id"],
+                        level_ids=sorted({r["level_id"] for r in rest} | {target["level_id"]}),
+                        branch=target["branch"], before_date=target["date"],
+                        before_run=int(target["run_number"])).values() for h in recs]
+                    fresh = verdicts_of_run(rest, past, bool(target.get("extended_rules_enabled")))
+                    patches = {r["id"]: {**fresh[r["id"]], "engine_version": ENGINE_VERSION} for r in rest
+                               if (r["overall_status"], r.get("violated_rules")) !=
+                               (fresh[r["id"]]["overall_status"], fresh[r["id"]]["violated_rules"])}
+                    if patches:
+                        try:
+                            data_manager.update_qc_records(
+                                month, patches, actor=auth.current_operator(),
+                                commit_message=f"QC verdict refresh after a delete: {target['test_name']} "
+                                               f"{target['date']} run {target['run_number']}")
+                        except Exception as exc:
+                            st.error(f"⛔ Deleted, but the verdict of the other level was not refreshed: {exc}")
+                            st.stop()
+                _tell_later_runs(target)
                 st.toast("Deleted.", icon="🗑️")
                 st.rerun()

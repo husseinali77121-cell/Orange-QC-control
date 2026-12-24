@@ -27,6 +27,15 @@ deployed on Streamlit Community Cloud.
 
 ---
 
+## 0d. Changelog — v1.4 (24 Dec 2026)
+
+- **Limits:** a result exactly on ±1/2/3SD no longer violates the rule (engine 1.3.0). Saved verdicts are not changed.
+- **History:** deleting one level re-judges the other level of that run; after a correction or a delete, later runs whose verdict would now differ are listed (never changed).
+- **Storage:** month files above 1 MB open; two phones saving at the same moment neither lose a result nor store the same run twice; reads are cached for 60 seconds, and refreshed on Evaluate & Save.
+- **Connection:** no internet or a refused token shows a plain Arabic message instead of a traceback (replaces PR #3).
+- **Clock:** dates and saved times are Cairo time (the server runs on UTC).
+- **Sigma & trends:** two lots with the same mean/SD are no longer mixed; an alert names the side of the latest shift; no CLIA suggestion for CA 125, CK-MB, urine tests; amylase, CK, LDH and magnesium added.
+
 ## 0c. Changelog — v1.3 (Dec 2026 line-by-line review)
 
 A second full review, this time running the code instead of reading it. Every
@@ -163,13 +172,16 @@ Unlike a simple "one point → one rule" lookup, `core/westgard_engine.py`
 distinguishes **within-run** rules (comparing two control levels run
 together) from **across-run** rules (comparing a level's history over time):
 
+"Beyond" means strictly past the limit: a control lying exactly on ±2SD or ±3SD
+is inside it (Westgard: "exceeds the limit").
+
 | Rule | Scope | Status | Meaning |
 |---|---|---|---|
 | 1-2s | across-run | Warning (trigger only) | One control beyond ±2SD — check the other rules before deciding |
 | 1-3s | across-run | Reject | One control beyond ±3SD — random error |
 | 2-2s (within-run) | within-run | Reject | Both levels in the same run beyond ±2SD, same side — systematic error |
 | 2-2s (across-run) | across-run | Reject | Same level beyond ±2SD, same side, two runs in a row — systematic error |
-| R-4s | within-run | Reject | Range between two levels in the same run ≥4SD — random error |
+| R-4s | within-run | Reject | One level above +2SD and another below −2SD in the same run — random error |
 | 4-1s | across-run | Reject | Same level beyond ±1SD, same side, 4 runs in a row — systematic error |
 | 10x̄ | across-run | Reject | Same level on the same side of the mean for 10 runs in a row — systematic error |
 | 8x̄ / 9x̄ / 12x̄ / 7T | across-run | Reject (optional) | Extended multirule — off by default, toggle per your QC SOP |
@@ -188,7 +200,7 @@ the Z-scores (and therefore the rule verdicts) of past runs.
 `active_version()` returns `None` (not a wrong future lot) if nothing was
 effective yet on the requested date.
 
-Validated with **138 tests** in `tests/` (pure logic, the PDF byte output, and
+Validated with **170 tests** in `tests/` (pure logic, the PDF byte output, and
 all seven pages executed through `streamlit.testing.AppTest`), all passing.
 
 ## 3. Running it
@@ -277,8 +289,8 @@ open rather than guessed at:
    the NEXT run number, so adding Level 2 to an existing run means setting the
    number back manually. If your workflow is "one level at a time", say so and
    the default can follow the last run instead.
-4. **CLIA TEa table**: the suggestions in `core/sigma.py` are transcribed, not
-   verified against the current CLIA document for every analyte. Each test's
+4. **CLIA TEa table**: the suggestions in `core/sigma.py` were checked
+   against the CLIA 2025 table on westgard.com on 24 Dec 2026. Each test's
    TEa still needs Dr. Tarek's sign-off before Sigma numbers are used for
    decisions.
 5. **Sigma-based rule selection per test**: still advisory by design; switching
