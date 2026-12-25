@@ -34,7 +34,7 @@ import streamlit as st
 from core.date_utils import lab_now, lab_today
 from core import auth, data_manager
 from core.models import TestDefinition, QCRecord, QCPoint
-from core.run_assembly import is_same_press, merge_run_points
+from core.run_assembly import expected_levels, is_same_press, merge_run_points, missing_levels
 from core.westgard_engine import evaluate_run, status_by_level, ENGINE_VERSION
 
 st.set_page_config(page_title="QC Entry — Orange Lab QC", page_icon="📝", layout="wide")
@@ -50,10 +50,13 @@ st.title("📝 QC Entry")
 # just saved instead of the page blanking out under them.
 # Pressing Save again straight after a save (a double tap) keeps the form: clearing it then
 # replaced the verdict with "select at least one level".
+# Only the levels that were saved are cleared: the other level of the same run may be what the
+# technologist is ticking right now.
 _pressed_save = st.session_state.pop("qc_save_pressed", False)
-if not _pressed_save and st.session_state.pop("qc_clear_entry_form", False):
+if not _pressed_save:
+    _saved = st.session_state.pop("qc_clear_entry_form", ())
     for _k in [k for k in st.session_state
-               if k.startswith("inc_") or k.startswith("val_") or k.startswith("run_number_")]:
+               if _saved and (k.startswith("run_number_") or k in {f"{p}_{s}" for p in ("inc", "val") for s in _saved})]:
         st.session_state.pop(_k, None)
 
 defs = data_manager.load_test_definitions().get("tests", {})
@@ -77,14 +80,24 @@ extended_rules = c2.checkbox("Apply extended rules (8x / 9x / 12x / 7T)", value=
 # Load enough history PER LEVEL, isolated to this branch, to safely evaluate
 # every rule (including 10x/12x/7T which need up to 12 prior points).
 # ---------------------------------------------------------------------------
-same_day_runs = data_manager.runs_on_date(test_id, branch, run_date.isoformat())
-default_run = (same_day_runs[-1] + 1) if same_day_runs else 1
-# Keyed by date on purpose: without a key the widget keeps whatever value it
+same_day_runs = data_manager.records_on_date(test_id, branch, run_date.isoformat())
+needed = expected_levels(defs[test_id], run_date.isoformat())
+last_run = max(same_day_runs, default=0)
+waiting = missing_levels(needed, same_day_runs[last_run]) if last_run else {}
+# A level entered on its own completes the last run. It used to open a new run, so Level 1 and
+# Level 2 entered one after the other were never compared and an R-4s or a 2-2s came out as two
+# warnings.
+default_run = last_run if waiting else last_run + 1
+_run_key = f"run_number_{branch}_{test_id}_{run_date.isoformat()}"
+if waiting:
+    st.info(f"⏳ Run {last_run} is waiting for **{', '.join(waiting.values())}**. Enter it here and the run "
+            "is judged as a whole. For a separate new run, change the run number.")
+# Keyed by test, branch and date on purpose: without a key the widget keeps whatever value it
 # had, so changing the date left the previous day's run number in the box and
 # the run was saved under the wrong number (which then broke the run grouping
 # and the across-run rules that depend on run order).
 run_number = st.number_input("Run number", min_value=1, value=default_run, step=1,
-                              key=f"run_number_{run_date.isoformat()}")
+                              key=_run_key)
 
 # History = results STRICTLY BEFORE this run (earlier dates, or earlier runs
 # of the same date). A backdated entry is not judged against later results.
@@ -113,8 +126,10 @@ for level_id, lvl in td.levels.items():
     # saved as a result of 0 (which would be a false reject).
     include = cols[0].checkbox(f"{lvl.control_name}  ·  lot {version.lot_number}  ·  "
                                 f"mean {version.mean:g} ± {version.sd:g}", value=False,
-                                key=f"inc_{level_id}")
-    val = cols[1].number_input("Result", key=f"val_{level_id}", value=None, step=0.01, format="%.3f",
+                                key=f"inc_{test_id}_{level_id}")
+    # Keyed by test: with one key for all tests, a result typed for Glucose stayed in the box
+    # when the test was changed and was saved as Urea.
+    val = cols[1].number_input("Result", key=f"val_{test_id}_{level_id}", value=None, step=0.01, format="%.3f",
                                 label_visibility="collapsed", placeholder="result")
     if include:
         level_values[level_id] = (val, version)
@@ -122,6 +137,10 @@ for level_id, lvl in td.levels.items():
 def _on_save():
     data_manager.refresh_reads()
     st.session_state["qc_save_pressed"] = True
+
+
+def _as_new_run(number):
+    st.session_state[_run_key] = number
 
 
 submitted = st.button("🔎 Evaluate & Save", type="primary", width="stretch",
@@ -163,6 +182,8 @@ if submitted:
             "Nothing was saved. If you need to correct a result, an admin can correct or delete it "
             "from QC History (section \"Correct / delete a result\") instead of re-entering it."
         )
+        st.button(f"➕ It is a repeat: enter it as run {last_run + 1}", on_click=_as_new_run,
+                  args=(last_run + 1,), key="qc_as_new_run")
         st.stop()
 
     yyyymm = run_date.strftime("%Y-%m")
@@ -194,25 +215,32 @@ if submitted:
 
     evaluation = evaluate_run(new_points, history_points, extended_rules=extended_rules)
 
-    # ---- render verdict ----
-    if evaluation.overall_status == "reject":
-        st.error("### 🔴 Status: REJECT — do not release patient results")
-    elif evaluation.overall_status == "warning":
-        st.warning("### 🟡 Status: WARNING — review before releasing")
-    else:
-        st.success("### 🟢 Status: IN CONTROL")
+    def show_verdict(evaluation, points, stored):
+        """The verdict of the whole run. A run that still misses a level never releases results."""
+        missing_now = {lid: name for lid, name in needed.items() if lid not in points}
+        if evaluation.overall_status == "reject":
+            st.error("### 🔴 Status: REJECT — do not release patient results")
+        elif missing_now:
+            st.warning(f"### ⏳ Status: INCOMPLETE — {', '.join(missing_now.values())} not entered yet")
+            st.caption(f"Do not release patient results on this level alone. Enter the missing level as run "
+                       f"{int(run_number)}: 2-2s within the run and R-4s compare the levels with each other."
+                       + (" So far this level is a WARNING." if evaluation.overall_status == "warning" else ""))
+        elif evaluation.overall_status == "warning":
+            st.warning("### 🟡 Status: WARNING — review before releasing")
+        else:
+            st.success("### 🟢 Status: IN CONTROL")
 
-    for lid, z in evaluation.per_level_z.items():
-        st.caption(f"{td.levels[lid].control_name}: result = {run_points[lid].result:g} → Z = {z:+.2f}")
-    if existing_same_run:
-        st.caption(
-            "ℹ️ This run already had: "
-            + ", ".join(sorted(td.levels[r["level_id"]].control_name for r in existing_same_run))
-            + " saved. The verdict below covers the whole run, and those saved results are updated "
-              "to match it."
-        )
+        for lid, z in evaluation.per_level_z.items():
+            name = td.levels[lid].control_name if lid in td.levels else lid
+            st.caption(f"{name}: result = {points[lid].result:g} → Z = {z:+.2f}")
+        if stored:
+            st.caption(
+                "ℹ️ This run already had: "
+                + ", ".join(sorted(r.get("control_name", r["level_id"]) for r in stored))
+                + " saved. The verdict below covers the whole run, and those saved results are updated "
+                  "to match it."
+            )
 
-    if evaluation.violations:
         for v in evaluation.violations:
             icon = "🔴" if v.status == "reject" else "🟡"
             with st.container(border=True):
@@ -221,8 +249,12 @@ if submitted:
                 st.markdown(f"**Error type:** {v.error_type}")
                 st.markdown(f"**Interpretation:** {v.interpretation}")
                 st.markdown(f"**Recommended action:** {v.action}")
-    else:
-        st.info("No Westgard rule violated. Run accepted — patient results may be released.")
+        if not evaluation.violations and not missing_now:
+            st.info("No Westgard rule violated. Run accepted — patient results may be released.")
+
+    verdict_box = st.empty()
+    with verdict_box.container():
+        show_verdict(evaluation, run_points, existing_same_run)
 
     # ---- persist (this is the ONE place a verdict is computed; every
     # other page reads overall_status/violated_rules back, it never
@@ -271,10 +303,24 @@ if submitted:
                  "Try again; if it keeps failing, check the GitHub token / data repo in the app secrets.")
         st.stop()
 
-    # Refresh the stored verdicts of the other levels of this run (only the
-    # ones that actually changed — update_qc_records audits every change).
+    # Read the run back and judge what is really stored. Two people can save Level 1 and Level 2
+    # at the same moment, each without seeing the other; whoever is written second finds both here.
+    # The stored verdicts that differ are refreshed (update_qc_records audits every change).
+    data_manager.refresh_reads()
+    try:
+        stored_run = data_manager.records_on_date(test_id, branch, run_date.isoformat())[int(run_number)]
+    except Exception as exc:
+        st.warning(f"⚠️ The result was saved, but the run could not be read back: {exc}. "
+                   "Check this run in QC History.")
+        stored_run = []
+    if {r["level_id"] for r in stored_run} - set(run_points):
+        run_points = merge_run_points({}, stored_run)
+        evaluation = evaluate_run(list(run_points.values()), history_points, extended_rules=extended_rules)
+        verdicts = status_by_level(evaluation, list(run_points))
+        with verdict_box.container():
+            show_verdict(evaluation, run_points, [r for r in stored_run if r["level_id"] not in entered_points])
     patches = {}
-    for r in existing_same_run:
+    for r in stored_run:
         new_verdict = verdicts[r["level_id"]]
         if (r.get("overall_status") != new_verdict["overall_status"]
                 or r.get("violated_rules") != new_verdict["violated_rules"]):
@@ -291,9 +337,18 @@ if submitted:
                        f"failed: {exc}. Their stored verdict is still the old one — re-save this run "
                        "or correct it from QC History.")
 
+    # A level added to an earlier run changes the history of the runs after it.
+    if run_date < lab_today() or int(run_number) < last_run:
+        later = data_manager.later_runs_to_review(test_id, branch, run_date.isoformat(), int(run_number))
+        if later:
+            st.warning("These later runs were judged without this result; their saved verdict was NOT changed. "
+                       "Look at them again: " + "; ".join(
+                           f"{h['date']} run {h['run_number']} ({'/'.join(h['was'])} → {'/'.join(h['now'])})"
+                           for h in later[:10]))
+
     st.toast("Saved to QC log.", icon="✅")
     st.success("Saved. The verdict above is what was written to the QC log — read it before "
                "moving on. The form clears for the next run.")
     # The verdict must stay on screen, so the form is cleared on the NEXT
     # rerun instead of immediately (see the top of this file).
-    st.session_state["qc_clear_entry_form"] = True
+    st.session_state["qc_clear_entry_form"] = [f"{test_id}_{lid}" for lid in level_values]

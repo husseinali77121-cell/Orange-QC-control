@@ -92,6 +92,54 @@ def count_runs(summaries: List[Any]) -> Dict[str, int]:
     return {"runs": len(all_runs), "rejected_runs": len(rejected_runs)}
 
 
+def expected_levels(definition: Dict[str, Any], date: str) -> Dict[str, str]:
+    """{level_id: control name} of every level a run of this test needs on `date`:
+    the levels that have a control lot in force on that day."""
+    out = {}
+    for lid, lvl in (definition.get("levels") or {}).items():
+        if any(v.get("effective_from", "") <= date for v in lvl.get("versions", [])):
+            out[lid] = lvl.get("control_name", lid)
+    return out
+
+
+def missing_levels(expected: Dict[str, str], records: List[Dict[str, Any]]) -> Dict[str, str]:
+    """Levels of one run that have no result yet. A run is complete, and its verdict can release
+    patient results, only when this is empty: 2-2s within-run and R-4s need every level."""
+    have = {r["level_id"] for r in records}
+    return {lid: name for lid, name in expected.items() if lid not in have}
+
+
+def split_pairs(records: List[Dict[str, Any]], expected: Dict[str, str]) -> List[Dict[str, Any]]:
+    """One run saved in halves: two consecutive runs of the same day, each short of a level, that
+    complete each other. Until Dec 2026 QC Entry numbered a level entered on its own as a new run,
+    so the within-run rules never saw both levels.
+
+    `records` = every record of one test and branch. Nothing is changed: returns what the two
+    halves say TOGETHER, for the person who signs the QC to look at.
+    """
+    from core.westgard_engine import evaluate_run
+    runs: Dict[tuple, List[Dict[str, Any]]] = {}
+    for r in records:
+        runs.setdefault((r["date"], int(r["run_number"])), []).append(r)
+    out, keys, used = [], sorted(runs), set()
+    for first, second in zip(keys, keys[1:]):
+        a, b = runs[first], runs[second]
+        levels_a, levels_b = {r["level_id"] for r in a}, {r["level_id"] for r in b}
+        if first[0] != second[0] or first in used or levels_a & levels_b:
+            continue
+        if not missing_levels(expected, a) or missing_levels(expected, a + b):
+            continue
+        used.add(second)
+        history = [point_from_record(h) for k in keys if k < first for h in runs[k]]
+        together = evaluate_run([point_from_record(r) for r in a + b], history,
+                                extended_rules=any(r.get("extended_rules_enabled") for r in a + b))
+        order = {"in_control": 0, "warning": 1, "reject": 2}
+        was = max((r.get("overall_status", "in_control") for r in a + b), key=lambda v: order.get(v, 0))
+        out.append({"date": first[0], "runs": (first[1], second[1]), "was": was,
+                    "together": together.overall_status, "rules": sorted({v.rule_id for v in together.violations})})
+    return out
+
+
 def verdicts_of_run(records: List[Dict[str, Any]], history: List[Dict[str, Any]],
                      extended_rules: bool = False) -> Dict[str, Dict[str, Any]]:
     """Verdict of each stored record of ONE run, judged again from scratch:

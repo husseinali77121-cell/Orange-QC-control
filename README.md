@@ -285,10 +285,12 @@ open rather than guessed at:
 2. **A shared login**: one QC password + a typed operator name. That is fine
    for ISO traceability of "who ran it", but anyone can type anyone's name.
    Per-person logins are a decision for you and Dr. Tarek, not a bug fix.
-3. **Run numbering when a second level is entered late**: the form defaults to
-   the NEXT run number, so adding Level 2 to an existing run means setting the
-   number back manually. If your workflow is "one level at a time", say so and
-   the default can follow the last run instead.
+3. **One level at a time**: a level entered on its own now completes the last run
+   instead of opening a new one, and until every level with a lot in force is in,
+   the run reads INCOMPLETE and releases nothing. The rule behind it is two
+   control materials of different concentration each day of testing (42 CFR
+   493.1256(d)(3)(i)). A test that is meant to run on one level needs only that
+   level set up on Test Setup.
 4. **CLIA TEa table**: the suggestions in `core/sigma.py` were checked
    against the CLIA 2025 table on westgard.com on 24 Dec 2026. Each test's
    TEa still needs Dr. Tarek's sign-off before Sigma numbers are used for
