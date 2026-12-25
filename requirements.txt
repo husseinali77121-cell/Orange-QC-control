@@ -1,4 +1,4 @@
-streamlit>=1.50,<1.66   # 1.65 is the last version tested
+streamlit>=1.67,<1.68   # 1.67 is the last version tested; 1.65 could leave boxes of the previous step on screen
 plotly>=5.22
 matplotlib>=3.8
 fpdf2>=2.7.6,<3

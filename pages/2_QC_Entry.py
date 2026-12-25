@@ -34,7 +34,7 @@ import streamlit as st
 from core.date_utils import lab_now, lab_today
 from core import auth, data_manager
 from core.models import TestDefinition, QCRecord, QCPoint
-from core.run_assembly import merge_run_points
+from core.run_assembly import is_same_press, merge_run_points
 from core.westgard_engine import evaluate_run, status_by_level, ENGINE_VERSION
 
 st.set_page_config(page_title="QC Entry — Orange Lab QC", page_icon="📝", layout="wide")
@@ -48,7 +48,10 @@ st.title("📝 QC Entry")
 # Deferred form reset: after a successful save we clear the entry widgets on
 # the next rerun, so the technologist can still read the verdict that was
 # just saved instead of the page blanking out under them.
-if st.session_state.pop("qc_clear_entry_form", False):
+# Pressing Save again straight after a save (a double tap) keeps the form: clearing it then
+# replaced the verdict with "select at least one level".
+_pressed_save = st.session_state.pop("qc_save_pressed", False)
+if not _pressed_save and st.session_state.pop("qc_clear_entry_form", False):
     for _k in [k for k in st.session_state
                if k.startswith("inc_") or k.startswith("val_") or k.startswith("run_number_")]:
         st.session_state.pop(_k, None)
@@ -116,8 +119,13 @@ for level_id, lvl in td.levels.items():
     if include:
         level_values[level_id] = (val, version)
 
+def _on_save():
+    data_manager.refresh_reads()
+    st.session_state["qc_save_pressed"] = True
+
+
 submitted = st.button("🔎 Evaluate & Save", type="primary", width="stretch",
-                      on_click=data_manager.refresh_reads)
+                      on_click=_on_save)
 
 if submitted:
     if not level_values:
@@ -134,13 +142,19 @@ if submitted:
         st.stop()
 
     # ---- duplicate guard: block re-submitting the exact same run ----
-    duplicates = []
+    duplicates, just_saved = [], []
+
+    def _my_press(record, value):
+        return is_same_press(record, value, auth.current_operator(), lab_now().isoformat())
+
     for level_id in level_values:
         existing = data_manager.find_existing_record(
             test_id=test_id, level_id=level_id, branch=branch,
             date=run_date.isoformat(), run_number=int(run_number),
         )
-        if existing:
+        if existing and _my_press(existing, level_values[level_id][0]):
+            just_saved.append(level_id)
+        elif existing:
             duplicates.append(td.levels[level_id].control_name)
     if duplicates:
         st.error(
@@ -232,13 +246,25 @@ if submitted:
             engine_version=ENGINE_VERSION,
             timestamp=lab_now().isoformat(),
         )
-        records_to_save.append(rec.to_dict())
+        if level_id not in just_saved:
+            records_to_save.append(rec.to_dict())
 
     try:
+        if not records_to_save:
+            raise data_manager.DuplicateRunError("already saved by this press")
         data_manager.append_qc_records(
             yyyymm, records_to_save,
             commit_message=f"QC entry: {td.test_name} run {run_number} on {run_date.isoformat()} ({branch})"
         )
+    except data_manager.DuplicateRunError as exc:
+        # the second half of a double tap: the first half has saved exactly these results
+        data_manager.refresh_reads()
+        stored = [data_manager.find_existing_record(test_id=test_id, level_id=lid, branch=branch,
+                                                    date=run_date.isoformat(), run_number=int(run_number))
+                  for lid in level_values]
+        if not all(r and _my_press(r, level_values[r["level_id"]][0]) for r in stored):
+            st.error(f"⛔ Nothing was saved: {exc}. See this run in QC History.")
+            st.stop()
     except Exception as exc:
         st.error(f"⛔ The save did not complete: {exc}\n\n"
                  "The verdict above may not be in the QC log: check QC History first. "

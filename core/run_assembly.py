@@ -33,6 +33,21 @@ def run_key(test_id: str, date: str, run_number: int) -> str:
     return f"{test_id}|{date}|{int(run_number)}"
 
 
+def is_same_press(existing: Dict[str, Any], result: float, operator: str, now: str,
+                  seconds: int = 60) -> bool:
+    """True when a stored record is what this very button press has just saved: the same
+    value, by the same person, moments ago. Saving takes a second or two on GitHub and a
+    second tap runs the page again: it answered "already exists, nothing was saved" and
+    took the verdict (a REJECT too) off the screen."""
+    from datetime import datetime
+    try:
+        age = (datetime.fromisoformat(now) - datetime.fromisoformat(existing["timestamp"])).total_seconds()
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (0 <= age <= seconds and existing.get("operator") == operator
+            and existing.get("result") == result)
+
+
 def point_from_record(rec: Dict[str, Any]) -> QCPoint:
     """Rebuild the QCPoint a stored record was scored from (its own mean/SD)."""
     return QCPoint(
