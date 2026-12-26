@@ -27,6 +27,7 @@ Fixed after review:
 import streamlit as st
 
 from core.date_utils import lab_today
+from core.run_assembly import expected_levels, missing_levels
 from core import auth, data_manager
 from core.models import TestDefinition
 
@@ -112,7 +113,8 @@ st.subheader("🩺 QC Health by Test")
 badge = {"in_control": "🟢", "warning": "🟡", "reject": "🔴"}
 latest_run_per_test = {}
 for (test_id, date, run_number), recs in runs.items():
-    candidate = {"date": date, "run_number": run_number, "status": _run_worst_status(recs)}
+    candidate = {"date": date, "run_number": run_number, "status": _run_worst_status(recs),
+                 "missing": missing_levels(expected_levels(defs.get(test_id, {}), date), recs)}
     prev = latest_run_per_test.get(test_id)
     if not prev or (date, run_number) > (prev["date"], prev["run_number"]):
         latest_run_per_test[test_id] = candidate
@@ -121,7 +123,11 @@ for test_id, t in defs.items():
     if not t.get("active", True):
         continue
     info = latest_run_per_test.get(test_id)
-    if info:
+    if info and info["missing"] and info["status"] != "reject":
+        st.markdown(f"⏳ **{t['test_name']}** — last run {info['date']} (run {info['run_number']}): INCOMPLETE, "
+                    f"{', '.join(info['missing'].values())} not entered"
+                    + (" · WARNING so far" if info["status"] == "warning" else ""))
+    elif info:
         st.markdown(
             f"{badge[info['status']]} **{t['test_name']}** — last run {info['date']} "
             f"(run {info['run_number']}): {info['status'].replace('_', ' ').upper()}"

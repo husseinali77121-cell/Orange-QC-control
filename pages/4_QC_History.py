@@ -25,7 +25,7 @@ import streamlit as st
 
 from core.date_utils import lab_now, lab_today
 from core import auth, data_manager
-from core.run_assembly import later_runs_affected, verdicts_of_run
+from core.run_assembly import expected_levels, split_pairs, verdicts_of_run
 
 st.set_page_config(page_title="QC History — Orange Lab QC", page_icon="📋", layout="wide")
 
@@ -50,10 +50,26 @@ records = data_manager.load_qc_records_range(months)
 records = [r for r in records if date_from.isoformat() <= r["date"] <= date_to.isoformat()]
 if test_filter != "All":
     records = [r for r in records if r["test_id"] == test_filter]
-if status_filter != "All":
-    records = [r for r in records if r["overall_status"] == status_filter]
 if branch_filter != "All":
     records = [r for r in records if r["branch"] == branch_filter]
+
+# Runs whose levels were saved as two runs (see run_assembly.split_pairs) and that are worse
+# together than what was signed. Nothing is changed here: the verdicts stay as they were saved.
+_halves = []
+for _tid, _br in sorted({(r["test_id"], r["branch"]) for r in records}):
+    _own = [r for r in records if (r["test_id"], r["branch"]) == (_tid, _br)]
+    for _p in split_pairs(_own, expected_levels(defs.get(_tid, {}), date_to.isoformat())):
+        if _p["together"] == "reject" and _p["was"] != "reject":
+            _halves.append({"Date": _p["date"], "Branch": _br, "Test": _own[0]["test_name"],
+                            "Runs": f"{_p['runs'][0]} + {_p['runs'][1]}", "Saved as": _p["was"].upper(),
+                            "Together": "REJECT", "Rule(s)": ", ".join(_p["rules"])})
+if _halves:
+    st.warning(f"⚠️ {len(_halves)} run(s) were saved in two halves, one level each, and are a REJECT when the "
+               "levels are read together. The saved verdicts were not changed — review them:")
+    st.dataframe(pd.DataFrame(_halves), width="stretch", hide_index=True)
+
+if status_filter != "All":
+    records = [r for r in records if r["overall_status"] == status_filter]
 records.sort(key=lambda r: (r["date"], r["run_number"]), reverse=True)
 
 if not records:
@@ -172,8 +188,7 @@ st.subheader("✏️ Correct / delete a result (admin)")
 
 with st.expander("Open (admin password required)"):
     if auth.require_admin():
-        from core.models import QCPoint
-        from core.westgard_engine import evaluate_run, status_by_level, ENGINE_VERSION
+        from core.westgard_engine import ENGINE_VERSION
 
         def _rlabel(r):
             return (f"{r['date']} · run {r['run_number']} · {r['branch']} · {r['test_name']} / "
@@ -184,12 +199,7 @@ with st.expander("Open (admin password required)"):
 
         def _tell_later_runs(rec):
             """After a correction: which LATER runs were judged with the old value?"""
-            months_ = data_manager.months_between(
-                (dt.date.fromisoformat(rec["date"]) - dt.timedelta(days=365)).isoformat(),
-                lab_today().isoformat())
-            pool_ = [r for r in data_manager.load_qc_records_range(months_)
-                     if r["test_id"] == rec["test_id"] and r["branch"] == rec["branch"]]
-            hit = later_runs_affected(pool_, rec["date"], rec["run_number"])
+            hit = data_manager.later_runs_to_review(rec["test_id"], rec["branch"], rec["date"], rec["run_number"])
             if hit:
                 st.session_state["fix_notice"] = [
                     "These later runs were judged with the old value; their saved verdict was NOT changed. "
@@ -219,19 +229,18 @@ with st.expander("Open (admin password required)"):
                 same_run = [r for r in data_manager.load_qc_records(month)
                             if r["test_id"] == target["test_id"] and r["branch"] == target["branch"]
                             and r["date"] == target["date"] and r["run_number"] == target["run_number"]]
-                points = [QCPoint(level_id=r["level_id"], date=r["date"], run_number=r["run_number"],
-                                  result=(new_val if r["id"] == target["id"] else r["result"]),
-                                  mean=r["mean_used"], sd=r["sd_used"], record_id=r["id"]) for r in same_run]
-                hist = []
-                for r in same_run:
-                    for h in data_manager.load_qc_history_for_level(
-                            test_id=r["test_id"], level_id=r["level_id"], branch=r["branch"],
-                            before_date=r["date"], before_run=int(r["run_number"])):
-                        hist.append(QCPoint(level_id=h["level_id"], date=h["date"], run_number=h["run_number"],
-                                            result=h["result"], mean=h["mean_used"], sd=h["sd_used"],
-                                            record_id=h["id"]))
-                ev = evaluate_run(points, hist, extended_rules=bool(target.get("extended_rules_enabled")))
-                verdicts = status_by_level(ev, [r["level_id"] for r in same_run])
+                # every level of the test, not only those of this run: 4-1s, 10x and 2-2s read across
+                # levels, and a correction judged on one level's history could clear a reject
+                past = [h for recs in data_manager.load_qc_history_for_levels(
+                    test_id=target["test_id"],
+                    level_ids=sorted(set(defs.get(target["test_id"], {}).get("levels", {}))
+                                     | {r["level_id"] for r in same_run}),
+                    branch=target["branch"], before_date=target["date"],
+                    before_run=int(target["run_number"])).values() for h in recs]
+                fresh = verdicts_of_run(
+                    [{**r, "result": new_val} if r["id"] == target["id"] else r for r in same_run],
+                    past, bool(target.get("extended_rules_enabled")))
+                verdicts = {r["level_id"]: fresh[r["id"]] for r in same_run}
                 patches = {}
                 for r in same_run:
                     patch = {**verdicts[r["level_id"]], "engine_version": ENGINE_VERSION}
@@ -276,7 +285,8 @@ with st.expander("Open (admin password required)"):
                 if rest:
                     past = [h for recs in data_manager.load_qc_history_for_levels(
                         test_id=target["test_id"],
-                        level_ids=sorted({r["level_id"] for r in rest} | {target["level_id"]}),
+                        level_ids=sorted(set(defs.get(target["test_id"], {}).get("levels", {}))
+                                         | {r["level_id"] for r in rest} | {target["level_id"]}),
                         branch=target["branch"], before_date=target["date"],
                         before_run=int(target["run_number"])).values() for h in recs]
                     fresh = verdicts_of_run(rest, past, bool(target.get("extended_rules_enabled")))

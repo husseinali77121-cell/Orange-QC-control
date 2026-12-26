@@ -35,6 +35,7 @@ Only JSON, base64-encoded for GitHub Contents API as required by GitHub.
 """
 
 import base64
+import datetime as dt
 import json
 import os
 import time
@@ -384,10 +385,28 @@ def is_before_run(rec: Dict[str, Any], before_date: Optional[str], before_run: O
     return before_run is not None and int(rec["run_number"]) < int(before_run)
 
 
+def records_on_date(test_id: str, branch: str, date: str) -> Dict[int, List[Dict[str, Any]]]:
+    """{run number: its records} already saved for this test/branch on this date, in run order."""
+    runs: Dict[int, List[Dict[str, Any]]] = {}
+    for r in load_qc_records(date[:7]):
+        if r["test_id"] == test_id and r["branch"] == branch and r["date"] == date:
+            runs.setdefault(int(r["run_number"]), []).append(r)
+    return dict(sorted(runs.items()))
+
+
 def runs_on_date(test_id: str, branch: str, date: str) -> List[int]:
     """Run numbers already saved for this test/branch on this date (any level)."""
-    return sorted({int(r["run_number"]) for r in load_qc_records(date[:7])
-                   if r["test_id"] == test_id and r["branch"] == branch and r["date"] == date})
+    return list(records_on_date(test_id, branch, date))
+
+
+def later_runs_to_review(test_id: str, branch: str, date: str, run_number: int) -> List[Dict[str, Any]]:
+    """Later runs whose saved verdict no longer matches the history, after a result of (date, run)
+    was added, corrected or deleted. See run_assembly.later_runs_affected."""
+    from core.run_assembly import later_runs_affected
+    start = (dt.date.fromisoformat(date) - dt.timedelta(days=365)).isoformat()
+    pool = [r for r in load_qc_records_range(months_between(start, lab_today().isoformat()))
+            if r["test_id"] == test_id and r["branch"] == branch]
+    return later_runs_affected(pool, date, int(run_number))
 
 
 def delete_qc_record(yyyymm: str, record_id: str, reason: str, commit_message: str,

@@ -157,8 +157,8 @@ def test_future_dated_entry_is_refused(app_env):
     _seed(app_env, [])
     at = _page("pages/2_QC_Entry.py").run()
     at.date_input[0].set_value(date.today() + timedelta(days=1)).run()
-    at.checkbox(key="inc_level_1").check().run()
-    at.number_input(key="val_level_1").set_value(100.0).run()
+    at.checkbox(key="inc_glucose_level_1").check().run()
+    at.number_input(key="val_glucose_level_1").set_value(100.0).run()
     at.button[0].click().run()
     assert not at.exception, [f"{e.type}: {e.message}" for e in at.exception]
     assert any("future" in e.value.lower() for e in at.error)
@@ -174,9 +174,9 @@ def test_second_level_submission_re_evaluates_the_whole_run(app_env):
     at = _page("pages/2_QC_Entry.py").run()
     # The form defaults to the NEXT run number (2, because run 1 exists), so the
     # technologist has to point it back at run 1 to add a level to that run.
-    at.number_input(key=f"run_number_{d}").set_value(1).run()
-    at.checkbox(key="inc_level_2").check().run()
-    at.number_input(key="val_level_2").set_value(213.0).run()   # z = +2.17
+    at.number_input(key=f"run_number_{BRANCH}_glucose_{d}").set_value(1).run()
+    at.checkbox(key="inc_glucose_level_2").check().run()
+    at.number_input(key="val_glucose_level_2").set_value(213.0).run()   # z = +2.17
     at.button[0].click().run()
     assert not at.exception, [f"{e.type}: {e.message}" for e in at.exception]
 
@@ -195,8 +195,8 @@ def test_a_double_tap_on_save_keeps_the_verdict_and_saves_once(app_env):
     d = date.today().isoformat()
     _seed(app_env, [])
     at = _page("pages/2_QC_Entry.py").run()
-    at.checkbox(key="inc_level_1").check().run()
-    at.number_input(key="val_level_1").set_value(112.0).run()      # z = +4: reject
+    at.checkbox(key="inc_glucose_level_1").check().run()
+    at.number_input(key="val_glucose_level_1").set_value(112.0).run()      # z = +4: reject
     at.button[0].click().run()
     assert any("REJECT" in e.value for e in at.error)
     at.button[0].click().run()
@@ -207,7 +207,7 @@ def test_a_double_tap_on_save_keeps_the_verdict_and_saves_once(app_env):
     assert len(json.loads(path.read_text())["records"]) == 1
     # the form still clears for the next run
     at.run()
-    assert at.number_input(key="val_level_1").value is None
+    assert at.number_input(key="val_glucose_level_1").value is None
 
 
 def test_the_same_run_with_another_value_is_still_refused(app_env):
@@ -215,8 +215,8 @@ def test_the_same_run_with_another_value_is_still_refused(app_env):
     d = date.today().isoformat()
     _seed(app_env, [_record("level_1", 101.0, 100.0, 3.0, d)])
     at = _page("pages/2_QC_Entry.py").run()
-    at.number_input(key=f"run_number_{d}").set_value(1).run()
-    at.checkbox(key="inc_level_1").check().run()
-    at.number_input(key="val_level_1").set_value(112.0).run()
+    at.number_input(key=f"run_number_{BRANCH}_glucose_{d}").set_value(1).run()
+    at.checkbox(key="inc_glucose_level_1").check().run()
+    at.number_input(key="val_glucose_level_1").set_value(112.0).run()
     at.button[0].click().run()
     assert any("Nothing was saved" in e.value for e in at.error)
