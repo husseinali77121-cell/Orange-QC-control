@@ -27,6 +27,12 @@ deployed on Streamlit Community Cloud.
 
 ---
 
+## 0e. Changelog — v1.5 (31 Dec 2026)
+
+- **Mean/SD check:** before a new lot or a new test is saved, values that look mistyped are listed and wait for "The values match the insert": SD above 15% or below 1% of the mean, a mean more than 25% away from the last lot, an SD twice as wide or as narrow as in the last lot, or another level's values. Who confirmed is stored with the test. The limits are at the top of `core/limits_check.py`.
+- **Lots already saved** get the same check in QC Entry and in Test Setup until an admin confirms them. No saved mean, SD or verdict is changed.
+- **Forms:** what was typed for one level or test no longer stays in the boxes for the next one (new lot, new test, quality goals).
+
 ## 0d. Changelog — v1.4 (24 Dec 2026)
 
 - **Limits:** a result exactly on ±1/2/3SD no longer violates the rule (engine 1.3.0). Saved verdicts are not changed.

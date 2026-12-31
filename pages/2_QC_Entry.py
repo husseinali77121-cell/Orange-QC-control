@@ -34,6 +34,7 @@ import streamlit as st
 from core.date_utils import lab_now, lab_today
 from core import auth, data_manager
 from core.models import TestDefinition, QCRecord, QCPoint
+from core.limits_check import saved_lot_reasons
 from core.run_assembly import expected_levels, is_same_press, merge_run_points, missing_levels
 from core.westgard_engine import evaluate_run, status_by_level, ENGINE_VERSION
 
@@ -120,6 +121,11 @@ for level_id, lvl in td.levels.items():
     if version.expiry_date and version.expiry_date < run_date.isoformat():
         st.warning(f"⚠️ **{lvl.control_name}** lot `{version.lot_number}` expired on "
                    f"{version.expiry_date}. Verify control integrity before accepting this run.")
+
+    unusual = saved_lot_reasons(td, level_id, version)
+    if unusual:
+        st.warning(f"⚠️ **{lvl.control_name}**: this lot's mean/SD may be mistyped, so its verdict may be "
+                   f"wrong. {' '.join(unusual)} An admin can confirm or replace it in Test Setup.")
 
     cols = st.columns([2, 1, 1])
     # Unticked + empty by default: a level that was forgotten must NOT be
