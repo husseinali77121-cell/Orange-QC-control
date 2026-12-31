@@ -26,6 +26,7 @@ import streamlit as st
 
 from core.date_utils import lab_now, lab_today
 from core import auth, data_manager
+from core.limits_check import confirmation, out_of_order, saved_lot_reasons, suspicious_limits
 from core.models import TestDefinition, ControlLevel, LevelVersion
 from core.sigma import suggest_clia_tea
 
@@ -41,6 +42,38 @@ if not auth.require_admin():
 st.title("⚙️ Test Setup")
 st.caption("Define analytes and control levels for the BIOBASE BK-280.")
 
+# A saved form starts empty again: what was typed for one test or level must not wait in the
+# boxes for the next one. The message survives the rerun that clears them.
+_round = st.session_state.setdefault("setup_round", 0)
+if "setup_saved" in st.session_state:
+    st.success(st.session_state.pop("setup_saved"))
+
+
+def _store(test, message, commit_message):
+    """Save the definition, say so on the next run, and start with empty forms."""
+    try:
+        data_manager.save_test_definition(test.to_dict(), commit_message=commit_message)
+    except Exception as exc:
+        st.error(f"⛔ Not saved — the storage write failed: {exc}\n\n"
+                 "Reload the page to see whether it was stored, then try again.")
+        st.stop()
+    for k in ("pending_test", "pending_lot"):
+        st.session_state.pop(k, None)
+    st.session_state["setup_saved"] = message
+    st.session_state["setup_round"] = _round + 1
+    st.rerun()
+
+
+def _look_again(typed, reasons, key):
+    """The values as typed look wrong: show why, and save them only when an admin says so."""
+    with st.container(border=True):
+        st.warning("### ⚠️ Not saved yet: check the mean and SD against the control insert\n"
+                   "المتوسط أو الـ SD شكله مكتوب غلط. راجعه على ورقة الكنترول قبل الحفظ.\n\n"
+                   + "\n".join(f"- {r}" for r in reasons))
+        st.caption("Typed: " + " · ".join(typed) + ". Wrong value? Correct it in the form above and save again.")
+        return st.button("The values match the insert: save them", key=key)
+
+
 defs = data_manager.load_test_definitions().get("tests", {})
 
 tab_new, tab_edit, tab_lot, tab_goals = st.tabs(
@@ -54,9 +87,9 @@ with tab_new:
     st.subheader("Create a new test")
     with st.form("new_test_form"):
         c1, c2, c3 = st.columns(3)
-        test_name = c1.text_input("Test name (e.g. Glucose)")
-        unit = c2.text_input("Unit (e.g. mg/dL)")
-        method = c3.text_input("Method (optional)")
+        test_name = c1.text_input("Test name (e.g. Glucose)", key=f"name_{_round}")
+        unit = c2.text_input("Unit (e.g. mg/dL)", key=f"unit_{_round}")
+        method = c3.text_input("Method (optional)", key=f"method_{_round}")
 
         n_levels = st.radio("Number of control levels", [1, 2, 3], index=1, horizontal=True)
 
@@ -66,10 +99,10 @@ with tab_new:
         for i in range(n_levels):
             with st.expander(default_names[i], expanded=True):
                 lc1, lc2, lc3, lc4 = st.columns(4)
-                lot = lc1.text_input("Lot number", key=f"lot_{i}")
-                expiry = lc2.date_input("Expiry date", key=f"exp_{i}", value=None)
-                mean = lc3.number_input("Mean", key=f"mean_{i}", step=0.01, format="%.3f")
-                sd = lc4.number_input("SD", key=f"sd_{i}", step=0.001, format="%.4f")
+                lot = lc1.text_input("Lot number", key=f"lot_{_round}_{i}")
+                expiry = lc2.date_input("Expiry date", key=f"exp_{_round}_{i}", value=None)
+                mean = lc3.number_input("Mean", key=f"mean_{_round}_{i}", step=0.01, format="%.3f")
+                sd = lc4.number_input("SD", key=f"sd_{_round}_{i}", step=0.001, format="%.4f")
                 level_inputs.append({"name": default_names[i], "lot": lot, "expiry": expiry,
                                       "mean": mean, "sd": sd})
 
@@ -77,6 +110,7 @@ with tab_new:
         submitted = st.form_submit_button("Save test")
 
     if submitted:
+        st.session_state.pop("pending_test", None)
         bad_expiry = [
             li["name"] for li in level_inputs
             if li["expiry"] and li["expiry"] < effective_from
@@ -125,14 +159,28 @@ with tab_new:
                 levels=levels, active=True,
                 created_at=lab_now().isoformat(), updated_at=lab_now().isoformat(),
             )
-            try:
-                data_manager.save_test_definition(td.to_dict(), commit_message=f"Add test: {test_name}")
-            except Exception as exc:
-                st.error(f"⛔ Not saved — the storage write failed: {exc}\n\n"
-                         "Reload the page to see whether it was stored, then try again.")
-                st.stop()
-            st.success(f"Saved **{test_name}** with {n_levels} control level(s).")
-            st.rerun()
+            reasons = []
+            for level_id, lvl in td.levels.items():
+                # each level is compared with the ones before it, so a pair is named once
+                before = {li["name"]: li for li in level_inputs[:int(level_id[-1]) - 1]}
+                found = suspicious_limits(lvl.versions[0].mean, lvl.versions[0].sd, others=before)
+                reasons += [f"**{lvl.control_name}**: {r}" for r in found]
+            reasons += out_of_order(level_inputs)
+            if reasons:
+                st.session_state["pending_test"] = {"test": td.to_dict(), "reasons": reasons}
+            else:
+                _store(td, f"Saved **{td.test_name}** with {n_levels} control level(s).",
+                       f"Add test: {td.test_name}")
+
+    pending = st.session_state.get("pending_test")
+    if pending and _look_again(
+            [f"{lvl['control_name']} {lvl['versions'][0]['mean']:g} ± {lvl['versions'][0]['sd']:g}"
+             for lvl in pending["test"]["levels"].values()], pending["reasons"], "confirm_new_test"):
+        td = TestDefinition.from_dict(pending["test"])
+        td.limits_confirmed = [confirmation(level_id, lvl.versions[0], auth.current_operator(), lab_now().isoformat())
+                               for level_id, lvl in td.levels.items()]
+        _store(td, f"Saved **{td.test_name}** with {len(td.levels)} control level(s). Mean and SD confirmed by "
+                   f"{auth.current_operator()}.", f"Add test: {td.test_name} (unusual mean/SD confirmed)")
 
 # ---------------------------------------------------------------------------
 # View / edit
@@ -153,6 +201,16 @@ with tab_edit:
                         f"Effective from: {active.effective_from}"
                         + (f" · Expires: {active.expiry_date}" if active.expiry_date else "")
                     )
+                    unusual = saved_lot_reasons(td, level_id, active)
+                    if unusual:
+                        st.warning("⚠️ This lot's mean/SD may be mistyped: check it against the control insert. "
+                                   + " ".join(unusual))
+                        if st.button("The values match the insert", key=f"confirm_{test_id}_{level_id}"):
+                            td.limits_confirmed.append(confirmation(level_id, active, auth.current_operator(),
+                                                                    lab_now().isoformat()))
+                            td.updated_at = lab_now().isoformat()
+                            _store(td, f"Mean and SD of {td.test_name}, {lvl.control_name} confirmed.",
+                                   f"Mean/SD confirmed: {td.test_name}/{level_id} lot {active.lot_number}")
                 elif lvl.versions:
                     next_start = sorted(v.effective_from for v in lvl.versions)[0]
                     st.error(f"⚠️ No lot is active for today — the earliest configured lot "
@@ -191,16 +249,23 @@ with tab_lot:
         level_id = st.selectbox("Control level", list(td.levels.keys()),
                                  format_func=lambda k: td.levels[k].control_name)
 
-        with st.form("new_lot_form"):
+        # Keyed by test and level: with one form for all, the mean and SD typed for one level stayed
+        # in the boxes when the level was changed, and were saved on the other one.
+        _k = f"{_round}_{test_id}_{level_id}"
+        in_force = td.levels[level_id].active_version()
+        if in_force:
+            st.caption(f"In force now: lot `{in_force.lot_number}`, mean {in_force.mean:g} ± {in_force.sd:g} {td.unit}")
+        with st.form(f"new_lot_form_{_k}"):
             c1, c2, c3, c4 = st.columns(4)
-            lot = c1.text_input("New lot number")
-            expiry = c2.date_input("Expiry date", value=None)
-            mean = c3.number_input("New mean", step=0.01, format="%.3f")
-            sd = c4.number_input("New SD", step=0.001, format="%.4f")
-            eff = st.date_input("Effective from", value=lab_today())
+            lot = c1.text_input("New lot number", key=f"new_lot_{_k}")
+            expiry = c2.date_input("Expiry date", value=None, key=f"new_exp_{_k}")
+            mean = c3.number_input("New mean", step=0.01, format="%.3f", key=f"new_mean_{_k}")
+            sd = c4.number_input("New SD", step=0.001, format="%.4f", key=f"new_sd_{_k}")
+            eff = st.date_input("Effective from", value=lab_today(), key=f"new_eff_{_k}")
             submitted_lot = st.form_submit_button("Add lot version")
 
         if submitted_lot:
+            st.session_state.pop("pending_lot", None)
             if sd <= 0:
                 st.error("SD must be greater than 0.")
             elif mean <= 0:
@@ -220,15 +285,33 @@ with tab_lot:
                 )
                 td.levels[level_id].versions.append(version)
                 td.updated_at = lab_now().isoformat()
-                try:
-                    data_manager.save_test_definition(
-                        td.to_dict(), commit_message=f"New lot for {td.test_name}/{level_id}: {lot}"
-                    )
-                except Exception as exc:
-                    st.error(f"⛔ The new lot was NOT saved: {exc}")
-                    st.stop()
-                st.success(f"New lot `{lot}` added for {td.levels[level_id].control_name}, effective {eff}.")
-                st.rerun()
+                reasons = saved_lot_reasons(td, level_id, version)
+                if reasons:
+                    st.session_state["pending_lot"] = {"where": [test_id, level_id], "version": version.to_dict(),
+                                                       "reasons": reasons}
+                else:
+                    _store(td, f"New lot `{version.lot_number}` added for {td.test_name}, "
+                               f"{td.levels[level_id].control_name}, effective {eff}.",
+                           f"New lot for {td.test_name}/{level_id}: {lot}")
+
+        pending = st.session_state.get("pending_lot")
+        if pending and pending["where"] != [test_id, level_id]:
+            st.session_state.pop("pending_lot")       # another test or level was picked since
+        elif pending and _look_again(
+                [f"{td.test_name}, {td.levels[level_id].control_name}, lot {pending['version']['lot_number']}: "
+                 f"{pending['version']['mean']:g} ± {pending['version']['sd']:g}"],
+                pending["reasons"], "confirm_new_lot"):
+            td = TestDefinition.from_dict(defs[test_id])
+            version = LevelVersion.from_dict(pending["version"])
+            if td.levels[level_id].has_duplicate_effective_date(version.effective_from):
+                st.error("A lot with this effective date was saved in the meantime. Nothing was saved.")
+                st.stop()
+            td.levels[level_id].versions.append(version)
+            td.limits_confirmed.append(confirmation(level_id, version, auth.current_operator(), lab_now().isoformat()))
+            td.updated_at = lab_now().isoformat()
+            _store(td, f"New lot `{version.lot_number}` added for {td.test_name}, {td.levels[level_id].control_name}. "
+                       f"Mean and SD confirmed by {auth.current_operator()}.",
+                   f"New lot for {td.test_name}/{level_id}: {version.lot_number} (unusual mean/SD confirmed)")
 
 
 # ---------------------------------------------------------------------------
@@ -263,21 +346,21 @@ with tab_goals:
             st.caption("No CLIA suggestion for this test name — enter TEa from your chosen source "
                        "(e.g. EFLM biological variation, RCPA, manufacturer claim).")
 
-        with st.form("goals_form"):
+        with st.form(f"goals_form_{g_test_id}"):
             c1, c2, c3 = st.columns(3)
-            tea_pct = c1.number_input("TEa (%)", min_value=0.0, step=0.5, format="%.2f",
+            tea_pct = c1.number_input("TEa (%)", key=f"tea_pct_{g_test_id}", min_value=0.0, step=0.5, format="%.2f",
                                       value=float(gtd.tea_percent if gtd.tea_percent is not None
                                                   else (sug.get("pct") or 0.0) if sug else 0.0))
             tea_abs = c2.number_input(f"TEa absolute ({gtd.unit or 'test unit'}) — optional",
-                                      min_value=0.0, step=0.1, format="%.3f",
+                                      key=f"tea_abs_{g_test_id}", min_value=0.0, step=0.1, format="%.3f",
                                       value=float(gtd.tea_abs if gtd.tea_abs is not None else 0.0))
-            tea_src = c3.text_input("TEa source", value=gtd.tea_source or ("CLIA 2024" if sug else ""))
+            tea_src = c3.text_input("TEa source", key=f"tea_src_{g_test_id}", value=gtd.tea_source or ("CLIA 2024" if sug else ""))
             c4, c5 = st.columns(2)
-            use_bias = c4.checkbox("I have an EQA / peer bias for this test",
+            use_bias = c4.checkbox("I have an EQA / peer bias for this test", key=f"use_bias_{g_test_id}",
                                    value=gtd.bias_percent is not None)
-            bias = c4.number_input("Bias (%) — signed, e.g. -2.5", step=0.1, format="%.2f",
+            bias = c4.number_input("Bias (%) — signed, e.g. -2.5", key=f"bias_{g_test_id}", step=0.1, format="%.2f",
                                    value=float(gtd.bias_percent or 0.0))
-            bias_src = c5.text_input("Bias source (e.g. 'EQA Oct 2026', 'Peer group')",
+            bias_src = c5.text_input("Bias source (e.g. 'EQA Oct 2026', 'Peer group')", key=f"bias_src_{g_test_id}",
                                      value=gtd.bias_source)
             save_goals = st.form_submit_button("Save quality goals")
 

@@ -147,6 +147,8 @@ class TestDefinition:
     tea_source: str = ""
     bias_percent: Optional[float] = None
     bias_source: str = ""
+    # Lots whose unusual mean/SD an admin has looked at and confirmed (core/limits_check.py).
+    limits_confirmed: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -164,6 +166,7 @@ class TestDefinition:
             "tea_source": self.tea_source,
             "bias_percent": self.bias_percent,
             "bias_source": self.bias_source,
+            "limits_confirmed": self.limits_confirmed,
         }
 
     @staticmethod
@@ -183,6 +186,7 @@ class TestDefinition:
             tea_source=d.get("tea_source", ""),
             bias_percent=d.get("bias_percent"),
             bias_source=d.get("bias_source", ""),
+            limits_confirmed=list(d.get("limits_confirmed") or []),
         )
 
 
