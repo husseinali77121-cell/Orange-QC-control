@@ -27,6 +27,10 @@ deployed on Streamlit Community Cloud.
 
 ---
 
+## 0h. Changelog — v1.8 (31 Dec 2026)
+
+- **Investigation (CAPA):** it can't be closed while the responsible person, root cause, corrective action or recheck QC result is empty ("-" counts as empty). The page names what is missing and saves nothing; what was typed stays. Immediate and preventive action are optional, and "open" / "investigating" can be saved with anything empty. Investigations closed before this are not touched.
+
 ## 0g. Changelog — v1.7 (31 Dec 2026)
 
 - **Home page:** a rejected run whose investigation (CAPA) is not closed stays on the home page after the month ends, up to 12 months back, with its date. A button opens QC History from the oldest one. The counts of the month are still the month's.

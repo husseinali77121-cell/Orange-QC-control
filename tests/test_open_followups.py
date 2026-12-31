@@ -12,7 +12,7 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.followup import open_runs  # noqa: E402
+from core.followup import missing_to_close, open_runs  # noqa: E402
 
 pytest.importorskip("streamlit")
 from core import data_manager as dm  # noqa: E402
@@ -35,6 +35,33 @@ def good(day, level="level_2", run=1):
 
 def text(at):
     return "\n".join(e.value for kind in (at.warning, at.caption, at.markdown) for e in kind)
+
+
+DONE = {"Responsible person": "Tester", "Root cause": "Old calibrator", "Corrective action": "New calibration",
+        "Recheck QC result": "Run 2 in control"}
+
+
+def fill(at, **values):
+    for label, value in values.items():
+        next(e for e in [*at.text_input, *at.text_area] if e.label.startswith(label)).set_value(value)
+
+
+def history(app_env, *records):
+    _seed(app_env, list(records))
+    at = _page("pages/4_QC_History.py")
+    at.session_state["history_from"] = OLD.isoformat()
+    return at.run()
+
+
+def save(at, status):
+    next(s for s in at.selectbox if s.label == "Status" and "closed" in s.options).set_value(status)
+    next(b for b in at.button if "Save investigation" in b.label).click().run()
+    assert not at.exception
+    return [e.value for e in at.error]
+
+
+def saved(day=TODAY):
+    return [r.get("capa") for r in dm.load_qc_records(day.strftime("%Y-%m")) if r["overall_status"] == "reject"]
 
 
 def metric(at):
@@ -83,6 +110,7 @@ def test_the_button_opens_history_from_the_oldest_and_closing_it_clears_the_home
     assert not hist.exception and hist.date_input[0].value == OLD
     pick = next(s for s in hist.selectbox if s.label == "Select rejected run")
     pick.set_value(next(o for o in pick.options if OLD.isoformat() in o)).run()
+    fill(hist, **DONE)
     next(s for s in hist.selectbox if s.label == "Status" and "closed" in s.options).set_value("closed")
     next(b for b in hist.button if "Save investigation" in b.label).click().run()
     assert not hist.exception
@@ -121,3 +149,40 @@ def test_on_github_a_past_month_is_downloaded_once_until_it_changes(github, monk
 def test_a_data_repo_with_no_folder_yet(github, monkeypatch):  # noqa: F811
     monkeypatch.setattr(dm.requests, "get", lambda *a, **k: _Resp(404))
     assert dm.load_past_records("2027-01") == []
+
+
+def test_an_investigation_is_not_closed_with_empty_fields(app_env):  # noqa: F811
+    at = history(app_env, bad(TODAY))
+    errors = save(at, "closed")
+    assert len(errors) == 1 and all(x in errors[0] for x in DONE) and saved() == [None]
+    fill(at, **{**DONE, "Root cause": "  ", "Recheck QC result": "-"})
+    errors = save(at, "closed")
+    assert "Root cause, Recheck QC result**" in errors[0] and "Responsible" not in errors[0] and saved() == [None]
+    fill(at, **DONE)                                                       # what was typed is still there
+    assert save(at, "closed") == [] and saved()[0]["status"] == "closed" and saved()[0]["root_cause"] == "Old calibrator"
+    assert metric(_page("app.py").run()) == "0"
+
+
+@pytest.mark.parametrize("status", ["open", "investigating"])
+def test_an_investigation_that_stays_open_can_be_saved_empty(app_env, status):  # noqa: F811
+    at = history(app_env, bad(TODAY))
+    assert save(at, status) == [] and saved()[0]["status"] == status
+
+
+def test_what_was_closed_empty_before_stays_as_it_is(app_env):  # noqa: F811
+    at = history(app_env, bad(TODAY, capa="closed"))
+    assert saved() == [{"status": "closed"}] and metric(_page("app.py").run()) == "0"
+    fill(at, **{"Preventive action": "Added later"})
+    assert save(at, "closed") == [] and saved()[0]["preventive_action"] == "Added later"
+    old = {"status": "closed", "root_cause": "Old calibrator"}
+    assert missing_to_close({**old, "root_cause": ""}, old) == ["Root cause"]                      # but nothing is emptied
+    assert len(missing_to_close({"status": "closed"}, {"status": "investigating"})) == 4           # reopened: the rule holds
+
+
+def test_text_typed_for_one_run_does_not_move_to_the_next(app_env):  # noqa: F811
+    at = history(app_env, bad(TODAY), bad(LAST_MONTH))
+    fill(at, **{**DONE, "Recheck QC result": ""})
+    assert save(at, "closed")                                              # refused, and the text is kept for this run only
+    pick = next(s for s in at.selectbox if s.label == "Select rejected run")
+    pick.set_value(next(o for o in pick.options if o != pick.value)).run()
+    assert not at.exception and next(e for e in at.text_area if e.label == "Root cause").value == ""

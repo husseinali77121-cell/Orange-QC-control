@@ -25,6 +25,7 @@ import streamlit as st
 
 from core.date_utils import lab_now, lab_today
 from core import auth, data_manager
+from core.followup import REQUIRED_TO_CLOSE, missing_to_close
 from core.run_assembly import expected_levels, restart_text, split_pairs, verdicts_of_run
 
 st.set_page_config(page_title="QC History — Orange Lab QC", page_icon="📋", layout="wide")
@@ -128,18 +129,21 @@ else:
     choice = st.selectbox("Select rejected run", list(options.keys()))
     rec = options[choice]
     existing_capa = rec.get("capa") or {}
+    # Its own boxes for every record: what was typed for one run must not show up under the next one.
+    k = f"{rec['id']}_{len(rec.get('audit_events') or [])}"
 
     with st.form("capa_form"):
+        st.caption("To close it: " + ", ".join(label for _, label in REQUIRED_TO_CLOSE) + ".")
         cc1, cc2 = st.columns(2)
         status = cc1.selectbox("Status", ["open", "investigating", "closed"],
-                                index=["open", "investigating", "closed"].index(existing_capa.get("status", "open")))
-        responsible = cc2.text_input("Responsible person", value=existing_capa.get("responsible_person", ""))
-        immediate_action = st.text_area("Immediate action taken", value=existing_capa.get("immediate_action", ""))
-        root_cause = st.text_area("Root cause", value=existing_capa.get("root_cause", ""))
-        corrective_action = st.text_area("Corrective action", value=existing_capa.get("corrective_action", ""))
-        preventive_action = st.text_area("Preventive action", value=existing_capa.get("preventive_action", ""))
+                                index=["open", "investigating", "closed"].index(existing_capa.get("status", "open")), key=f"capa_status_{k}")
+        responsible = cc2.text_input("Responsible person", value=existing_capa.get("responsible_person", ""), key=f"capa_responsible_person_{k}")
+        immediate_action = st.text_area("Immediate action taken", value=existing_capa.get("immediate_action", ""), key=f"capa_immediate_action_{k}")
+        root_cause = st.text_area("Root cause", value=existing_capa.get("root_cause", ""), key=f"capa_root_cause_{k}")
+        corrective_action = st.text_area("Corrective action", value=existing_capa.get("corrective_action", ""), key=f"capa_corrective_action_{k}")
+        preventive_action = st.text_area("Preventive action", value=existing_capa.get("preventive_action", ""), key=f"capa_preventive_action_{k}")
         recheck_qc = st.text_input("Recheck QC result (e.g. \"Repeated 2026-08-20 run 1 — IN CONTROL\")",
-                                    value=existing_capa.get("recheck_qc", ""))
+                                    value=existing_capa.get("recheck_qc", ""), key=f"capa_recheck_qc_{k}")
         save_capa = st.form_submit_button("💾 Save investigation")
 
     if save_capa:
@@ -158,6 +162,10 @@ else:
             "closed_by": auth.current_operator() if status == "closed" else existing_capa.get("closed_by", ""),
             "closed_at": now if status == "closed" else existing_capa.get("closed_at", ""),
         }
+        if status == "closed" and (missing := missing_to_close(capa, existing_capa)):
+            st.error(f"⛔ Not closed, and nothing was saved. Still empty: **{', '.join(missing)}**. "
+                     "Fill it in, or save it as open / investigating.")
+            st.stop()
         yyyymm = rec["date"][:7]
         try:
             data_manager.update_qc_record(
