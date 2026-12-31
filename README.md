@@ -27,6 +27,12 @@ deployed on Streamlit Community Cloud.
 
 ---
 
+## 0g. Changelog — v1.7 (31 Dec 2026)
+
+- **Home page:** a rejected run whose investigation (CAPA) is not closed stays on the home page after the month ends, up to 12 months back, with its date. A button opens QC History from the oldest one. The counts of the month are still the month's.
+- **QC Health by Test:** until the first run of a new month, the last run of the month before is shown instead of nothing.
+- **GitHub:** a past month is downloaded once, and again only after it changed.
+
 ## 0f. Changelog — v1.6 (31 Dec 2026)
 
 - **Single-test report:** the lot number, mean, SD and CV come from the results that are printed, not from the lot in force on the day of printing. A period with two lots lists each one with its dates, and the log says where each starts. Raw-unit charts draw every lot on its own mean.

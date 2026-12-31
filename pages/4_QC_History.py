@@ -38,7 +38,12 @@ st.title("📋 QC History")
 defs = data_manager.load_test_definitions().get("tests", {})
 
 c1, c2, c3, c4 = st.columns(4)
-date_from = c1.date_input("From", value=lab_today() - dt.timedelta(days=30))
+# the home page sends the date of the oldest investigation that is still open
+_since = st.session_state.pop("history_from", None)
+if _since:
+    st.session_state["hist_from"] = min(dt.date.fromisoformat(_since), lab_today() - dt.timedelta(days=30))
+st.session_state.setdefault("hist_from", lab_today() - dt.timedelta(days=30))
+date_from = c1.date_input("From", key="hist_from")
 date_to = c2.date_input("To", value=lab_today())
 test_filter = c3.selectbox("Test", ["All"] + list(defs.keys()),
                             format_func=lambda k: "All" if k == "All" else defs[k]["test_name"])

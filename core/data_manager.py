@@ -160,10 +160,30 @@ def _gh_get_cached(repo: str, branch: str, path: str) -> Optional[Dict[str, Any]
     return _gh_get_file(path)
 
 
+@st.cache_data(ttl=60, show_spinner=False, max_entries=4)
+def _gh_list_cached(repo: str, branch: str, folder: str) -> Dict[str, str]:
+    """{file name: sha} of a folder of the data repo ({} when it is not there yet)."""
+    resp = _call("get", f"{GITHUB_API}/repos/{repo}/contents/{folder}", headers=_headers(),
+                 params={"ref": branch}, timeout=15)
+    if resp.status_code == 404:
+        return {}
+    _check(resp)
+    return {f["name"]: f["sha"] for f in resp.json() if f.get("type") == "file"}
+
+
+@st.cache_data(show_spinner=False, max_entries=40)
+def _gh_get_version(repo: str, branch: str, path: str, sha: str) -> Any:
+    """A file as it was when its sha was listed: a past month is downloaded once, and again only
+    after somebody changed it (a CAPA was closed)."""
+    got = _gh_get_file(path)
+    return got["content"] if got else None
+
+
 def refresh_reads() -> None:
     """Forget cached reads. QC Entry calls it when "Evaluate & Save" is pressed, so the
     verdict always sees what another phone saved a second ago."""
     _gh_get_cached.clear()
+    _gh_list_cached.clear()
 
 
 def _gh_read_or_default(path: str, default: Any) -> Any:
@@ -271,6 +291,28 @@ def load_qc_records(yyyymm: str) -> List[Dict[str, Any]]:
     else:
         content = _local_read_or_default(path, default)
     return content.get("records", [])
+
+
+def load_past_records(before_month: str, max_months: int = 12) -> List[Dict[str, Any]]:
+    """Every saved result of the months before `before_month` (YYYY-MM), up to `max_months` back.
+    Only the months that have a file are read, so the home page can show what is still open."""
+    wanted = last_n_months(max_months + 1, f"{before_month}-01")[1:]
+    out: List[Dict[str, Any]] = []
+    if not _github_configured():
+        for m in wanted:
+            out.extend(load_qc_records(m))
+        return out
+    try:
+        files = _gh_list_cached(_repo(), _branch(), DATA_DIR_PREFIX.rstrip("/"))
+        for m in wanted:
+            sha = files.get(_month_path(m))
+            if sha:
+                content = _gh_get_version(_repo(), _branch(), _gh_path(_month_path(m)), sha)
+                out.extend((content or {}).get("records", []))
+    except StorageError as exc:
+        st.error(f"⛔ البيانات مش قادرة تتفتح: {exc}")
+        st.stop()
+    return out
 
 
 def load_qc_records_range(months: List[str]) -> List[Dict[str, Any]]:
