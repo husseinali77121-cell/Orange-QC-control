@@ -41,7 +41,8 @@ def _records():
 def test_summary_pdf_builds_with_unicode_rule_names_and_accented_branch():
     pdf = generate_qc_summary_pdf(
         lab_name="Orange Lab", branch="La Cit\u00e9", test_name="Glucose", unit="mg/dL",
-        control_name="Level 1 (Low)", lot_number="LOT-A", mean=100.0, sd=3.0,
+        control_name="Level 1 (Low)", lots=[{"lot_number": "LOT-A", "mean": 100.0, "sd": 3.0, "n": 3,
+                                                   "first": "2026-12-01", "last": "2026-12-03"}],
         date_range="2026-12-01 \u2192 2026-12-03", records=_records(),
         chart_png_bytes=None, prepared_by="Tech A", director_name="Dr. Tarek El-Shafei",
         extended_rules_enabled=True)

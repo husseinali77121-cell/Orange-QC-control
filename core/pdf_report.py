@@ -45,7 +45,7 @@ Otherwise the header falls back to a plain text wordmark. Drop your saved
 import os
 import tempfile
 from contextlib import contextmanager
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Tuple, Union
 
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
@@ -201,25 +201,48 @@ def _kv_row(pdf: QCReportPDF, pairs: List[tuple]):
     pdf.ln(11)
 
 
+def _cv(lot: Dict[str, Any]) -> float:
+    return round(lot["sd"] / lot["mean"] * 100, 2) if lot["mean"] else 0.0
+
+
+def _lots_table(pdf: "QCReportPDF", lots: List[Dict[str, Any]]):
+    headers = ["Lot", "Mean", "SD", "CV%", "Results from", "to", "Results"]
+    widths = [48, 26, 22, 20, 28, 28, 18]
+    pdf.sfont("B", 8)
+    pdf.set_fill_color(245, 245, 245)
+    for h, w in zip(headers, widths):
+        pdf.cell(w, 6, pdf.safe(h), border=1, fill=True, align="C")
+    pdf.ln()
+    pdf.sfont("", 8)
+    for lot in lots:
+        for val, w in zip([lot["lot_number"] or "-", f"{lot['mean']:g}", f"{lot['sd']:g}", f"{_cv(lot):g}%",
+                           lot["first"], lot["last"], str(lot["n"])], widths):
+            pdf.cell(w, 6, pdf.safe(val), border=1, align="C")
+        pdf.ln()
+    pdf.ln(3)
+
+
 def generate_qc_summary_pdf(
     lab_name: str,
     branch: str,
     test_name: str,
     unit: str,
     control_name: str,
-    lot_number: str,
-    mean: float,
-    sd: float,
+    lots: List[Dict[str, Any]],
     date_range: str,
     records: List[Dict[str, Any]],
     chart_png_bytes: Optional[bytes],
     prepared_by: str,
     director_name: str,
-    extended_rules_enabled: bool,
+    extended_rules_enabled: Union[bool, str],
 ) -> bytes:
     """
+    lots: core.run_assembly.lots_used(records) — the lots these results were judged on, never
+      the lot in force on the day of printing. One lot prints in the header; with more, each
+      prints with its dates, and the log says where each one starts.
     records: list of dicts with keys
-      date, run_number, result, z, status, rule_names(list[str])
+      date, run_number, result, z, status, rule_names(list[str]), and
+      lot, mean, sd, restart (see core.run_assembly.chart_points)
     already sorted chronologically (oldest -> newest). `status` and
     `rule_names` MUST be the values that were actually persisted at QC
     entry time (source of truth) — this function does not re-derive a
@@ -229,18 +252,29 @@ def generate_qc_summary_pdf(
     pdf.add_page()
 
     _section_title(pdf, f"{test_name} — {control_name}")
-    cv = round((sd / mean) * 100, 2) if mean else 0.0
-    _kv_row(pdf, [
-        ("Unit", unit or "-"),
-        ("Lot number", lot_number or "-"),
-        ("Mean", f"{mean:g}"),
-        ("SD", f"{sd:g}"),
-        ("CV%", f"{cv:g}%"),
-    ])
+    if len(lots) == 1:
+        lot = lots[0]
+        _kv_row(pdf, [
+            ("Unit", unit or "-"),
+            ("Lot number", lot["lot_number"] or "-"),
+            ("Mean", f"{lot['mean']:g}"),
+            ("SD", f"{lot['sd']:g}"),
+            ("CV%", f"{_cv(lot):g}%"),
+        ])
+    else:
+        _kv_row(pdf, [("Unit", unit or "-"), ("Control lots in this period", str(len(lots)))])
+        _lots_table(pdf, lots)
+    for lot in lots:
+        if lot.get("note"):
+            pdf.sfont("", 8)
+            pdf.multi_cell(0, 4.5, pdf.safe(f"Lot {lot['lot_number'] or '-'}, {lot['mean']:g} ± {lot['sd']:g}: {lot['note']}"),
+                           new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+            pdf.ln(1.5)
     _kv_row(pdf, [
         ("Date range", date_range),
         ("Total runs", str(len(records))),
-        ("Extended rules", "ON (8x/9x/12x/7T)" if extended_rules_enabled else "OFF (standard multirule)"),
+        ("Extended rules", extended_rules_enabled if isinstance(extended_rules_enabled, str)
+         else "ON (8x/9x/12x/7T)" if extended_rules_enabled else "OFF (standard multirule)"),
     ])
 
     n_reject = sum(1 for r in records if r["status"] == "reject")
@@ -274,7 +308,25 @@ def generate_qc_summary_pdf(
     pdf.ln()
 
     pdf.sfont("", 8)
+    lot_before = None
     for r in records:
+        # where a series starts: the lot the results under this line were judged on, or the
+        # corrective action that was done just before
+        lines = []
+        lot_here = (r.get("lot", ""), r.get("mean"), r.get("sd"))
+        if len(lots) > 1 and lot_here != lot_before:
+            lines.append(f"Lot {r['lot'] or '-'}: mean {r['mean']:g}, SD {r['sd']:g}")
+        lot_before = lot_here
+        if r.get("restart"):
+            lines.append(f"Before this run: {r['restart']}")
+        if lines:
+            if pdf.get_y() > 255:
+                pdf.add_page()
+            pdf.sfont("B", 8)
+            pdf.set_fill_color(232, 240, 250)
+            pdf.cell(sum(widths), 6, pdf.safe("  " + "   |   ".join(lines)), border=1, fill=True)
+            pdf.ln()
+            pdf.sfont("", 8)
         rgb = STATUS_RGB.get(r["status"], (0, 0, 0))
         row = [
             r["date"], str(r["run_number"]), f"{r['result']:g}", f"{r['z']:.2f}",

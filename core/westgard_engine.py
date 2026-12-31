@@ -27,7 +27,7 @@ from core.models import QCPoint
 # verdict. Stored on every QCRecord so historical results stay auditable
 # even if the rule set is revised later (see review point P1 "rule
 # configuration not stored with the record").
-ENGINE_VERSION = "1.3.0"   # 1.3.0: a result ON a limit does not violate it; 1.2.0: R-4s = one level >+2SD AND another <-2SD; 4-1s/10x also across levels; history strictly before the run
+ENGINE_VERSION = "1.4.0"   # 1.4.0: counting starts again on a new control lot and after a corrective action; 1.3.0: a result ON a limit does not violate it; 1.2.0: R-4s = one level >+2SD AND another <-2SD; 4-1s/10x also across levels; history strictly before the run
 
 
 # ---------------------------------------------------------------------------
@@ -263,6 +263,44 @@ def _make_violation(rule_id: str, scope: str, levels: List[str]) -> RuleViolatio
     )
 
 
+def counted_history(new_points: List[QCPoint], history: List[QCPoint]):
+    """The earlier results that the across-run rules may count together with this run.
+
+    Two things start a new series:
+      - another control lot (or another mean/SD): nine results above the OLD lot's mean say
+        nothing about the new one, yet the new lot's first result at +0.1SD was rejected by 10x;
+      - a calibration or another corrective action, written down with the run it was done for:
+        the results before it belong to the fault that was fixed.
+    1-2s and 1-3s look at the result alone and are not affected.
+
+    Returns ({level_id: its results}, results of all levels for the across-level rules).
+    """
+    if not new_points or any(p.restart for p in new_points):
+        return {}, []
+    run_key = min(p.sort_key for p in new_points)
+    # Only results STRICTLY BEFORE this run count as history. A backdated
+    # entry must not be judged against results that were run after it.
+    past = sorted((p for p in history if p.sort_key < run_key), key=lambda p: p.sort_key)
+    restarts = [p.sort_key for p in past if p.restart]
+    if restarts:
+        past = [p for p in past if p.sort_key >= restarts[-1]]
+    by_level: Dict[str, List[QCPoint]] = {}
+    for p in past:
+        by_level.setdefault(p.level_id, []).append(p)
+    lot_now = {lid: pts[-1].lot_key for lid, pts in by_level.items()}
+    lot_now.update({p.level_id: p.lot_key for p in new_points})
+    last_change = None
+    for lid, pts in by_level.items():
+        other = [i for i, p in enumerate(pts) if p.lot_key != lot_now[lid]]
+        if other:
+            key = pts[other[-1]].sort_key
+            last_change = key if last_change is None else max(last_change, key)
+            by_level[lid] = pts[other[-1] + 1:]
+    # "Consecutive results of all levels" has no gap in it: it starts after the last change of any lot.
+    together = [p for p in past if last_change is None or p.sort_key > last_change]
+    return by_level, together
+
+
 def evaluate_run(
     new_points: List[QCPoint],
     history: List[QCPoint],
@@ -305,13 +343,7 @@ def evaluate_run(
                 reject_levels_from_across_run.update([a.level_id, b.level_id])
 
     # ---- ACROSS-RUN rules (per level, using chronological history) ----
-    # Only results STRICTLY BEFORE this run count as history. A backdated
-    # entry must not be judged against results that were run after it.
-    run_key = min(p.sort_key for p in new_points) if new_points else None
-    history = [p for p in history if run_key is None or p.sort_key < run_key]
-    history_by_level: Dict[str, List[QCPoint]] = {}
-    for p in history:
-        history_by_level.setdefault(p.level_id, []).append(p)
+    history_by_level, history = counted_history(new_points, history)
 
     for np in new_points:
         series = sorted(

@@ -27,6 +27,14 @@ deployed on Streamlit Community Cloud.
 
 ---
 
+## 0f. Changelog — v1.6 (31 Dec 2026)
+
+- **Single-test report:** the lot number, mean, SD and CV come from the results that are printed, not from the lot in force on the day of printing. A period with two lots lists each one with its dates, and the log says where each starts. Raw-unit charts draw every lot on its own mean.
+- **New lot:** the rules that count several runs (2-2s, 4-1s, 10x, 8x/9x/12x/7T) start again on a new lot or on corrected limits. 1-2s and 1-3s are unchanged.
+- **Calibration or another corrective action:** QC Entry has a box for it. Ticking it (with what was done, saved with the operator's name) starts the count again from that run; without it the older results still count. It shows in QC History, on the charts and on the report. Engine 1.4.0.
+- **Correct a saved lot** (Test Setup): mean, SD, lot number, expiry or date, with a reason. The change is logged; saved results and verdicts are not changed, and the ones that would now differ are listed.
+- **Charts:** a result beyond ±4 SD is drawn (up to ±6 SD, then as a triangle with its Z written).
+
 ## 0e. Changelog — v1.5 (31 Dec 2026)
 
 - **Mean/SD check:** before a new lot or a new test is saved, values that look mistyped are listed and wait for "The values match the insert": SD above 15% or below 1% of the mean, a mean more than 25% away from the last lot, an SD twice as wide or as narrow as in the last lot, or another level's values. Who confirmed is stored with the test. The limits are at the top of `core/limits_check.py`.

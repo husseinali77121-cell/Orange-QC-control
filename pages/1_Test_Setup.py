@@ -21,13 +21,15 @@ Fixed after review:
     silently showing nothing.
 """
 
+import datetime as dt
 
 import streamlit as st
 
 from core.date_utils import lab_now, lab_today
 from core import auth, data_manager
-from core.limits_check import confirmation, out_of_order, saved_lot_reasons, suspicious_limits
+from core.limits_check import confirmation, is_confirmed, out_of_order, saved_lot_reasons, suspicious_limits
 from core.models import TestDefinition, ControlLevel, LevelVersion
+from core.run_assembly import runs_changed_by_new_limits
 from core.sigma import suggest_clia_tea
 
 st.set_page_config(page_title="Test Setup — Orange Lab QC", page_icon="⚙️", layout="wide")
@@ -47,6 +49,8 @@ st.caption("Define analytes and control levels for the BIOBASE BK-280.")
 _round = st.session_state.setdefault("setup_round", 0)
 if "setup_saved" in st.session_state:
     st.success(st.session_state.pop("setup_saved"))
+if "setup_review" in st.session_state:
+    st.warning(st.session_state.pop("setup_review"))
 
 
 def _store(test, message, commit_message):
@@ -57,7 +61,7 @@ def _store(test, message, commit_message):
         st.error(f"⛔ Not saved — the storage write failed: {exc}\n\n"
                  "Reload the page to see whether it was stored, then try again.")
         st.stop()
-    for k in ("pending_test", "pending_lot"):
+    for k in ("pending_test", "pending_lot", "pending_fix"):
         st.session_state.pop(k, None)
     st.session_state["setup_saved"] = message
     st.session_state["setup_round"] = _round + 1
@@ -74,10 +78,17 @@ def _look_again(typed, reasons, key):
         return st.button("The values match the insert: save them", key=key)
 
 
+def _lot_text(v):
+    """One saved lot in a line, for the change log and the correction form."""
+    return (f"lot `{v['lot_number']}` {v['mean']:g} ± {v['sd']:g} from {v['effective_from']}"
+            + (f", expires {v['expiry_date']}" if v.get("expiry_date") else ""))
+
+
 defs = data_manager.load_test_definitions().get("tests", {})
 
-tab_new, tab_edit, tab_lot, tab_goals = st.tabs(
-    ["➕ New test", "✏️ View / edit tests", "🧪 New lot for existing level", "🎯 Quality goals (TEa / Bias)"]
+tab_new, tab_edit, tab_lot, tab_goals, tab_fix = st.tabs(
+    ["➕ New test", "✏️ View / edit tests", "🧪 New lot for existing level", "🎯 Quality goals (TEa / Bias)",
+     "🛠️ Correct a saved lot"]
 )
 
 # ---------------------------------------------------------------------------
@@ -129,8 +140,7 @@ with tab_new:
                 f"⛔ A test with this name already exists (`{test_id}`). Creating it again would "
                 "replace its control levels and its whole lot history.\n\n"
                 "- Adding a new control lot? Use the **🧪 New lot for existing level** tab.\n"
-                "- Fixing a mistake in the existing test? Edit the data file directly, or ask for "
-                "a proper edit screen.\n"
+                "- Fixing a wrong mean, SD, lot number or date? Use the **🛠️ Correct a saved lot** tab.\n"
                 "- A genuinely different analyte? Give it a different name."
             )
         elif any(li["sd"] <= 0 for li in level_inputs):
@@ -220,6 +230,9 @@ with tab_edit:
                     st.warning("No lot configured yet for this level.")
                 if len(lvl.versions) > 1:
                     st.caption(f"{len(lvl.versions)} lot versions on record (history preserved for scoring old QC).")
+                for c in reversed([c for c in td.lot_changes if c["level_id"] == level_id]):
+                    st.caption(f"🛠️ {c['at'][:16].replace('T', ' ')} · {c['by']} corrected {_lot_text(c['old'])} → "
+                               f"{_lot_text(c['new'])} · reason: {c['reason']}")
             active_toggle = st.checkbox("Active", value=td.active, key=f"active_{test_id}")
             if active_toggle != td.active:
                 td.active = active_toggle
@@ -275,8 +288,8 @@ with tab_lot:
             elif td.levels[level_id].has_duplicate_effective_date(eff.isoformat()):
                 st.error(
                     f"A lot version for {td.levels[level_id].control_name} is already effective "
-                    f"from {eff.isoformat()}. Pick a different effective date, or edit that entry "
-                    "directly in the data file if this was a mistake."
+                    f"from {eff.isoformat()}. If its values were typed wrong, correct it in the "
+                    "**🛠️ Correct a saved lot** tab. For another new lot, pick a different date."
                 )
             else:
                 version = LevelVersion(
@@ -383,3 +396,127 @@ with tab_goals:
                     st.stop()
                 st.success(f"Saved quality goals for **{gtd.test_name}**.")
                 st.rerun()
+
+# ---------------------------------------------------------------------------
+# Correct a lot that was saved with a wrong value
+# ---------------------------------------------------------------------------
+def _runs_to_look_at(test, level_id, old, new):
+    """Saved results that were judged on the wrong limits: named, never changed."""
+    later = sorted(v.effective_from for v in test.levels[level_id].versions if v.effective_from > old["effective_from"])
+    months = data_manager.months_between(old["effective_from"], lab_today().isoformat())[-24:]
+    lines = []
+    records = [r for r in data_manager.load_qc_records_range(months) if r["test_id"] == test.test_id]
+    for branch in sorted({r["branch"] for r in records}):
+        found = runs_changed_by_new_limits([r for r in records if r["branch"] == branch], level_id, old, new,
+                                           until=later[0] if later else "")
+        if found["judged"]:
+            line = f"{branch}: {found['judged']} saved result(s) were judged on the old values."
+            if found["runs"]:
+                line += " With the corrected ones the verdict would differ in: " + "; ".join(
+                    f"{h['date']} run {h['run_number']} ({'/'.join(h['was'])} → {'/'.join(h['now'])})"
+                    for h in found["runs"][:15])
+                if len(found["runs"]) > 15:
+                    line += f"; and {len(found['runs']) - 15} more"
+            else:
+                line += " The corrected values give the same verdicts."
+            lines.append(line)
+    return lines
+
+
+def _save_correction(test, level_id, index, new, reason, confirmed):
+    old = test.levels[level_id].versions[index].to_dict()
+    test.levels[level_id].versions[index] = LevelVersion.from_dict(new)
+    test.lot_changes.append({"level_id": level_id, "at": lab_now().isoformat(), "by": auth.current_operator(),
+                             "reason": reason, "old": old, "new": new})
+    if confirmed:
+        test.limits_confirmed.append(confirmation(level_id, test.levels[level_id].versions[index],
+                                                  auth.current_operator(), lab_now().isoformat()))
+    test.updated_at = lab_now().isoformat()
+    limits_changed = (old["mean"], old["sd"]) != (new["mean"], new["sd"])
+    try:
+        lines = _runs_to_look_at(test, level_id, old, new) if limits_changed else []
+    except Exception as exc:
+        lines = [f"The saved results could not be checked against the corrected values: {exc}"]
+    if lines:
+        st.session_state["setup_review"] = (
+            "Saved results and their verdicts were NOT changed. Look at them in QC History:\n\n"
+            + "\n".join(f"- {line}" for line in lines))
+    _store(test, f"Corrected {test.test_name}, {test.levels[level_id].control_name}: {_lot_text(old)} → {_lot_text(new)}.",
+           f"Lot corrected: {test.test_name}/{level_id} {old['lot_number']} {old['mean']:g}/{old['sd']:g} -> "
+           f"{new['lot_number']} {new['mean']:g}/{new['sd']:g}")
+
+
+with tab_fix:
+    if not defs:
+        st.info("No tests configured yet.")
+    else:
+        st.subheader("Correct a saved lot")
+        st.caption(
+            "For a mean, SD, lot number or date that was typed wrong. الأرقام المصححة بتتطبق على النتايج الجاية بس. "
+            "Results already saved keep the values and the verdict they were judged with, and the change is logged "
+            "with your name. For a real new lot use the **🧪 New lot** tab."
+        )
+        f1, f2, f3 = st.columns(3)
+        fix_test = f1.selectbox("Test", list(defs.keys()), format_func=lambda k: defs[k]["test_name"], key="fix_test")
+        ftd = TestDefinition.from_dict(defs[fix_test])
+        fix_level = f2.selectbox("Control level", list(ftd.levels.keys()), key=f"fix_level_{fix_test}",
+                                 format_func=lambda k: ftd.levels[k].control_name)
+        versions = ftd.levels[fix_level].versions
+        order = sorted(range(len(versions)), key=lambda i: versions[i].effective_from, reverse=True)
+        fix_i = f3.selectbox("Saved lot", order, key=f"fix_lot_{fix_test}_{fix_level}_{_round}",
+                             format_func=lambda i: f"{versions[i].lot_number} from {versions[i].effective_from}")
+        if fix_i is None:
+            st.info("No lot is saved for this level yet.")
+        else:
+            old = versions[fix_i].to_dict()
+            st.caption(f"Saved now: {_lot_text(old)}")
+            _f = f"{_round}_{fix_test}_{fix_level}_{old['effective_from']}"
+            with st.form(f"fix_lot_form_{_f}"):
+                c1, c2, c3, c4 = st.columns(4)
+                n_lot = c1.text_input("Correct lot number", value=old["lot_number"], key=f"fix_no_{_f}")
+                n_exp = c2.date_input("Correct expiry date", key=f"fix_exp_{_f}",
+                                      value=dt.date.fromisoformat(old["expiry_date"]) if old["expiry_date"] else None)
+                n_mean = c3.number_input("Correct mean", value=float(old["mean"]), step=0.01, format="%.3f",
+                                         key=f"fix_mean_{_f}")
+                n_sd = c4.number_input("Correct SD", value=float(old["sd"]), step=0.001, format="%.4f",
+                                       key=f"fix_sd_{_f}")
+                n_eff = st.date_input("Correct effective date", value=dt.date.fromisoformat(old["effective_from"]),
+                                      key=f"fix_eff_{_f}")
+                n_reason = st.text_input("Reason (required)", key=f"fix_reason_{_f}")
+                submitted_fix = st.form_submit_button("Save the correction")
+
+            if submitted_fix:
+                st.session_state.pop("pending_fix", None)
+                # a box shows 3 or 4 decimals: a value that was not touched keeps all of its digits
+                new = {"effective_from": n_eff.isoformat(), "lot_number": n_lot.strip() or "N/A",
+                       "expiry_date": n_exp.isoformat() if n_exp else None, "mean": n_mean, "sd": n_sd}
+                others = [v for i, v in enumerate(versions) if i != fix_i]
+                if new == old:
+                    st.error("Nothing was changed, so nothing was saved.")
+                elif not n_reason.strip():
+                    st.error("Write the reason: it is kept with the change. Nothing was saved.")
+                elif n_sd <= 0 or n_mean <= 0:
+                    st.error("Mean and SD must be greater than 0. Nothing was saved.")
+                elif n_exp and n_exp < n_eff:
+                    st.error("Expiry date can't be before the effective date. Nothing was saved.")
+                elif any(v.effective_from == new["effective_from"] for v in others):
+                    st.error(f"Another lot of this level already starts on {new['effective_from']}. Nothing was saved.")
+                else:
+                    was_confirmed = is_confirmed(ftd, fix_level, versions[fix_i])
+                    trial = TestDefinition.from_dict(ftd.to_dict())
+                    trial.levels[fix_level].versions[fix_i] = LevelVersion.from_dict(new)
+                    same_limits = (old["mean"], old["sd"]) == (new["mean"], new["sd"])
+                    reasons = [] if same_limits and was_confirmed else saved_lot_reasons(
+                        trial, fix_level, trial.levels[fix_level].versions[fix_i])
+                    if reasons:
+                        st.session_state["pending_fix"] = {"where": [fix_test, fix_level, old], "new": new,
+                                                           "why": n_reason.strip(), "reasons": reasons}
+                    else:
+                        _save_correction(ftd, fix_level, fix_i, new, n_reason.strip(), same_limits and was_confirmed)
+
+            pending = st.session_state.get("pending_fix")
+            if pending and pending["where"] != [fix_test, fix_level, old]:
+                st.session_state.pop("pending_fix")
+            elif pending and _look_again([f"{ftd.test_name}, {ftd.levels[fix_level].control_name}: "
+                                          f"{_lot_text(pending['new'])}"], pending["reasons"], "confirm_fix"):
+                _save_correction(ftd, fix_level, fix_i, pending["new"], pending["why"], True)

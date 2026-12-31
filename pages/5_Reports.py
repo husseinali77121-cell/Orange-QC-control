@@ -24,11 +24,10 @@ import streamlit as st
 from core.date_utils import lab_today
 from core import auth, data_manager
 from core.models import TestDefinition
-from core.westgard_engine import rule_display_name
 from core.charts import build_lj_matplotlib, build_lj_matplotlib_zscore
 from core.pdf_report import generate_qc_summary_pdf, generate_monthly_qc_pdf
 from core.quality_summary import build_level_summaries
-from core.run_assembly import count_runs
+from core.run_assembly import chart_points, correction_note, count_runs, lots_used
 from core.text_sanitize import has_non_latin_text
 
 st.set_page_config(page_title="Reports — Orange Lab QC", page_icon="🖨️", layout="wide")
@@ -173,48 +172,27 @@ if st.button("📄 Generate PDF", type="primary"):
         st.stop()
 
     lvl = td.levels[level_id]
-    # Same fallback as the Levey-Jennings page: a report must still print when
-    # no lot is active TODAY (e.g. every lot is dated in the future), using the
-    # lot the printed results were scored against instead of crashing.
-    latest_version = lvl.reference_version(fallback_records=raw)
-    if latest_version is None:
-        ref_lot, ref_mean, ref_sd = raw[-1]["lot_number"], raw[-1]["mean_used"], raw[-1]["sd_used"]
-    else:
-        ref_lot, ref_mean, ref_sd = latest_version.lot_number, latest_version.mean, latest_version.sd
-    spans_multiple_lots = len({(r["mean_used"], r["sd_used"]) for r in raw}) > 1
-    if spans_multiple_lots and chart_mode == "Raw result units":
-        st.warning("⚠️ This range spans more than one control lot — the raw-unit chart in the "
-                   "PDF will reference the CURRENT lot's Mean/SD only. Consider switching to "
-                   "Standardized Z-score for an always-correct chart.")
-
-    # Build report rows straight from the SAVED verdict — no re-evaluation.
-    points_for_chart = []
-    for r in raw:
-        z = (r["result"] - r["mean_used"]) / r["sd_used"] if r["sd_used"] else 0.0
-        points_for_chart.append({
-            "date": r["date"], "run_number": r["run_number"], "result": r["result"],
-            "z": z, "status": r["overall_status"],
-            "rule_names": [rule_display_name(rid) for rid in r.get("violated_rules", [])],
-        })
+    # The lots, limits and verdicts all come from the saved records: what is signed is what was
+    # judged, whatever lot is in force on the day of printing.
+    lots = lots_used(raw)
+    for lot in lots:
+        lot["note"] = correction_note(td.lot_changes, level_id, lot)
+    points_for_chart = chart_points(raw)
 
     title = f"{td.test_name} — {lvl.control_name}"
     if chart_mode.startswith("Standardized"):
         chart_png = build_lj_matplotlib_zscore(points_for_chart, title=title)
     else:
-        chart_png = build_lj_matplotlib(points_for_chart, ref_mean, ref_sd, title=title)
+        chart_png = build_lj_matplotlib(points_for_chart, lots[-1]["mean"], lots[-1]["sd"], title=title)
 
-    # Not all runs in range necessarily used the same extended_rules
-    # setting — reflect that honestly in the report instead of assuming.
-    extended_flags = {r.get("extended_rules_enabled", False) for r in raw}
-    extended_note = (
-        extended_flags.pop() if len(extended_flags) == 1
-        else True  # mixed settings: show as ON so the reader knows to check individual rows
-    )
+    # Not all runs in range necessarily used the same extended_rules setting.
+    extended_flags = {bool(r.get("extended_rules_enabled")) for r in raw}
+    extended_note = "ON for some runs" if len(extended_flags) > 1 else extended_flags.pop()
 
     pdf_bytes = generate_qc_summary_pdf(
         lab_name=lab_name, branch=branch,
         test_name=td.test_name, unit=td.unit, control_name=lvl.control_name,
-        lot_number=ref_lot, mean=ref_mean, sd=ref_sd,
+        lots=lots,
         date_range=f"{date_from.isoformat()} → {date_to.isoformat()}",
         records=points_for_chart, chart_png_bytes=chart_png,
         prepared_by=prepared_by, director_name=director_name,

@@ -31,8 +31,8 @@ import streamlit as st
 from core.date_utils import lab_today
 from core import auth, data_manager
 from core.models import TestDefinition
-from core.westgard_engine import rule_display_name
 from core.charts import build_lj_plotly, build_lj_plotly_zscore
+from core.run_assembly import chart_points, lots_used
 
 st.set_page_config(page_title="Levey-Jennings — Orange Lab QC", page_icon="📊", layout="wide")
 
@@ -66,49 +66,27 @@ if not raw:
     st.stop()
 
 lvl = td.levels[level_id]
-# Reference lot for the raw-unit bands. `active_version()` alone used to be
-# read here and could be None (no lot effective today), which crashed the page
-# with AttributeError; reference_version() falls back to the lot the plotted
-# records were actually scored against.
-latest_version = lvl.reference_version(fallback_records=raw)
-if latest_version is None:
-    st.error("No control lot is configured for this level, so no reference bands can be drawn. "
-             "Add one in **Test Setup → New lot**.")
-    st.stop()
-spans_multiple_lots = len({(r["mean_used"], r["sd_used"]) for r in raw}) > 1
-
+lots = lots_used(raw)
 chart_mode = st.radio(
     "Chart mode",
     ["Standardized Z-score (recommended)", "Raw result units"],
     index=0,
     horizontal=True,
-    help="Standardized Z-score always uses fixed ±1/2/3 SD bands and is safe to use across a "
-         "lot change. Raw result units are easier to read at a glance but only make sense "
-         "within a single lot's mean/SD.",
+    help="Standardized Z-score always uses fixed ±1/2/3 SD bands. Raw result units draw each lot "
+         "over the mean and SD that its results were judged on.",
 )
-if spans_multiple_lots and chart_mode == "Raw result units":
-    st.warning(
-        "⚠️ This range spans more than one control lot (different Mean/SD were active at "
-        "different times). Raw-unit bands below use the CURRENT lot's Mean/SD for reference — "
-        "older points from a previous lot may look artificially off-target. Switch to "
-        "**Standardized Z-score** for an always-correct view across the lot change."
-    )
+if len(lots) > 1:
+    st.info("This range covers more than one control lot, each judged and drawn on its own limits: "
+            + " · ".join(f"`{l['lot_number'] or 'N/A'}` {l['mean']:g} ± {l['sd']:g} "
+                         f"({l['first']} to {l['last']})" for l in lots))
 
-# Build chart points straight from the SAVED verdict — no re-evaluation.
-points = []
-for r in raw:
-    z = (r["result"] - r["mean_used"]) / r["sd_used"] if r["sd_used"] else 0.0
-    points.append({
-        "date": r["date"], "run_number": r["run_number"], "result": r["result"],
-        "z": z, "status": r["overall_status"],
-        "rule_names": [rule_display_name(rid) for rid in r.get("violated_rules", [])],
-    })
-
+# Points come straight from the SAVED verdict and the SAVED limits — no re-evaluation.
+points = chart_points(raw)
 if chart_mode.startswith("Standardized"):
     fig = build_lj_plotly_zscore(points, title=f"{td.test_name} — {lvl.control_name}")
 else:
-    fig = build_lj_plotly(points, latest_version.mean, latest_version.sd,
-                           title=f"{td.test_name} — {lvl.control_name}")
+    fig = build_lj_plotly(points, lots[-1]["mean"], lots[-1]["sd"],
+                          title=f"{td.test_name} — {lvl.control_name}")
 st.plotly_chart(fig, width="stretch")
 
 n_reject = sum(1 for p in points if p["status"] == "reject")

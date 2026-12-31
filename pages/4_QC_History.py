@@ -25,7 +25,7 @@ import streamlit as st
 
 from core.date_utils import lab_now, lab_today
 from core import auth, data_manager
-from core.run_assembly import expected_levels, split_pairs, verdicts_of_run
+from core.run_assembly import expected_levels, restart_text, split_pairs, verdicts_of_run
 
 st.set_page_config(page_title="QC History — Orange Lab QC", page_icon="📋", layout="wide")
 
@@ -88,10 +88,11 @@ def _capa_status(r):
 
 df = pd.DataFrame([{
     "Date": r["date"], "Run": r["run_number"], "Branch": r["branch"],
-    "Test": r["test_name"], "Level": r["control_name"], "Result": r["result"],
+    "Test": r["test_name"], "Level": r["control_name"], "Lot": r.get("lot_number") or "-", "Result": r["result"],
     "Z": round((r["result"] - r["mean_used"]) / r["sd_used"], 2) if r["sd_used"] else 0,
     "Status": r["overall_status"].upper(),
     "Rule(s)": ", ".join(r.get("violated_rules", [])) or "-",
+    "Before this run": restart_text(r) or "-",
     "Operator": r["operator"],
     "CAPA": _capa_status(r),
 } for r in records])
