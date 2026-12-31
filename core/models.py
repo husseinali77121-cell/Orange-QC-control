@@ -149,6 +149,8 @@ class TestDefinition:
     bias_source: str = ""
     # Lots whose unusual mean/SD an admin has looked at and confirmed (core/limits_check.py).
     limits_confirmed: List[Dict[str, Any]] = field(default_factory=list)
+    # Append-only: every correction of a saved lot, {level_id, at, by, reason, old, new}.
+    lot_changes: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -167,6 +169,7 @@ class TestDefinition:
             "bias_percent": self.bias_percent,
             "bias_source": self.bias_source,
             "limits_confirmed": self.limits_confirmed,
+            "lot_changes": self.lot_changes,
         }
 
     @staticmethod
@@ -187,6 +190,7 @@ class TestDefinition:
             bias_percent=d.get("bias_percent"),
             bias_source=d.get("bias_source", ""),
             limits_confirmed=list(d.get("limits_confirmed") or []),
+            lot_changes=list(d.get("lot_changes") or []),
         )
 
 
@@ -204,6 +208,15 @@ class QCPoint:
     mean: float
     sd: float
     record_id: Optional[str] = None
+    lot: str = ""
+    # True when a calibration or another corrective action was done just before this run:
+    # the across-run rules start counting again from it.
+    restart: bool = False
+
+    @property
+    def lot_key(self):
+        """A lot is its number AND its limits: the same lot with a corrected mean is a new series."""
+        return (self.lot, self.mean, self.sd)
 
     @property
     def z(self) -> float:
@@ -260,6 +273,8 @@ class QCRecord:
     capa: Optional[Dict[str, Any]] = None
     audit_events: List[Dict[str, Any]] = field(default_factory=list)
     timestamp: str = ""
+    # {"what", "note", "by", "at"} when a corrective action was done just before this run.
+    series_restart: Optional[Dict[str, Any]] = None
 
     @property
     def run_key(self) -> str:
@@ -280,6 +295,8 @@ class QCRecord:
             mean=self.mean_used,
             sd=self.sd_used,
             record_id=self.id,
+            lot=self.lot_number or "",
+            restart=bool(self.series_restart),
         )
 
     def to_dict(self) -> Dict[str, Any]:

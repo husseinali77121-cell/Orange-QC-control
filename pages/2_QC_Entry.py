@@ -35,8 +35,9 @@ from core.date_utils import lab_now, lab_today
 from core import auth, data_manager
 from core.models import TestDefinition, QCRecord, QCPoint
 from core.limits_check import saved_lot_reasons
-from core.run_assembly import expected_levels, is_same_press, merge_run_points, missing_levels
-from core.westgard_engine import evaluate_run, status_by_level, ENGINE_VERSION
+from core.run_assembly import (expected_levels, is_same_press, merge_run_points, missing_levels,
+                               point_from_record)
+from core.westgard_engine import counted_history, evaluate_run, status_by_level, ENGINE_VERSION
 
 st.set_page_config(page_title="QC Entry — Orange Lab QC", page_icon="📝", layout="wide")
 
@@ -57,7 +58,7 @@ _pressed_save = st.session_state.pop("qc_save_pressed", False)
 if not _pressed_save:
     _saved = st.session_state.pop("qc_clear_entry_form", ())
     for _k in [k for k in st.session_state
-               if _saved and (k.startswith("run_number_") or k in {f"{p}_{s}" for p in ("inc", "val") for s in _saved})]:
+               if _saved and (k.startswith(("run_number_", "restart_")) or k in {f"{p}_{s}" for p in ("inc", "val") for s in _saved})]:
         st.session_state.pop(_k, None)
 
 defs = data_manager.load_test_definitions().get("tests", {})
@@ -140,6 +141,28 @@ for level_id, lvl in td.levels.items():
     if include:
         level_values[level_id] = (val, version)
 
+# A calibration ends the series: without a place to write it down, the ten results that were
+# rejected before it went on rejecting every good result after it.
+_last_raw = max(history_raw_all, key=lambda r: (r["date"], int(r["run_number"])), default=None)
+_last_rejects = [r for r in history_raw_all if _last_raw and r["overall_status"] == "reject"
+                 and (r["date"], int(r["run_number"])) == (_last_raw["date"], int(_last_raw["run_number"]))]
+if _last_rejects:
+    st.info(f"The last run ({_last_raw['date']} run {_last_raw['run_number']}) was a **REJECT**. If the cause was "
+            "fixed since then (a calibration, new reagent, a repair), tick the box below. Without it the results "
+            "before the fix are still counted with this one.")
+_rk = f"{branch}_{test_id}_{run_date.isoformat()}"
+restart = st.checkbox("🔧 A calibration or another corrective action was done since the last run  ·  "
+                      "اتعملت معايرة أو إجراء تصحيحي بعد آخر run", value=False, key=f"restart_{_rk}",
+                      help="The rules that count several runs (2-2s, 4-1s, 10x…) start again from this run. "
+                           "1-2s and 1-3s still judge this result. The action is saved with your name.")
+restart_what, restart_note = None, ""
+if restart:
+    r1, r2 = st.columns(2)
+    restart_what = r1.selectbox("What was done", ["Calibration", "New reagent", "Maintenance / part replaced", "Other"],
+                                index=None, key=f"restart_what_{_rk}", placeholder="choose")
+    restart_note = r2.text_input("Note (required for Other)", key=f"restart_note_{_rk}")
+
+
 def _on_save():
     data_manager.refresh_reads()
     st.session_state["qc_save_pressed"] = True
@@ -164,6 +187,11 @@ if submitted:
     if missing:
         st.error(f"⛔ No result entered for: **{', '.join(missing)}**. Enter the value or untick the "
                  "level. Nothing was saved.")
+        st.stop()
+
+    if restart and (not restart_what or (restart_what == "Other" and not restart_note.strip())):
+        st.error("⛔ Write what was done (calibration, reagent, repair…) or untick the corrective-action box. "
+                 "Nothing was saved.")
         st.stop()
 
     # ---- duplicate guard: block re-submitting the exact same run ----
@@ -197,7 +225,7 @@ if submitted:
     for level_id, (val, version) in level_values.items():
         entered_points[level_id] = QCPoint(
             level_id=level_id, date=run_date.isoformat(), run_number=int(run_number),
-            result=val, mean=version.mean, sd=version.sd)
+            result=val, mean=version.mean, sd=version.sd, lot=version.lot_number or "", restart=restart)
 
     # Levels of this SAME run that were saved earlier (e.g. Level 1 entered
     # this morning, Level 2 now). They are part of the run, so the within-run
@@ -210,14 +238,15 @@ if submitted:
         and r["date"] == run_date.isoformat() and int(r["run_number"]) == int(run_number)
         and r["level_id"] not in entered_points
     ]
+    # A corrective action belongs to the whole run, whichever level it was ticked with.
+    run_restart = next((r["series_restart"] for r in existing_same_run if r.get("series_restart")), None)
+    if restart and not run_restart:
+        run_restart = {"what": restart_what, "note": restart_note.strip(), "by": auth.current_operator(),
+                       "at": lab_now().isoformat()}
     run_points = merge_run_points(entered_points, existing_same_run)
     new_points = list(run_points.values())
 
-    history_points = [
-        QCPoint(level_id=r["level_id"], date=r["date"], run_number=r["run_number"],
-                result=r["result"], mean=r["mean_used"], sd=r["sd_used"], record_id=r["id"])
-        for r in history_raw_all
-    ]
+    history_points = [point_from_record(r) for r in history_raw_all]
 
     evaluation = evaluate_run(new_points, history_points, extended_rules=extended_rules)
 
@@ -239,6 +268,16 @@ if submitted:
         for lid, z in evaluation.per_level_z.items():
             name = td.levels[lid].control_name if lid in td.levels else lid
             st.caption(f"{name}: result = {points[lid].result:g} → Z = {z:+.2f}")
+        counted, _ = counted_history(list(points.values()), history_points)
+        if any(p.restart for p in points.values()):
+            st.caption("🔧 Counting starts again from this run: a corrective action was written down for it.")
+        else:
+            fresh = [f"{td.levels[lid].control_name} (lot {p.lot or 'N/A'})" for lid, p in points.items()
+                     if lid in td.levels and not counted.get(lid)
+                     and any(h.level_id == lid for h in history_points)]
+            if fresh:
+                st.caption("🆕 First result of a new series, so results judged on other limits are not counted with "
+                           "it: " + ", ".join(fresh))
         if stored:
             st.caption(
                 "ℹ️ This run already had: "
@@ -283,6 +322,7 @@ if submitted:
             extended_rules_enabled=extended_rules,
             engine_version=ENGINE_VERSION,
             timestamp=lab_now().isoformat(),
+            series_restart=run_restart,
         )
         if level_id not in just_saved:
             records_to_save.append(rec.to_dict())
@@ -331,6 +371,8 @@ if submitted:
         if (r.get("overall_status") != new_verdict["overall_status"]
                 or r.get("violated_rules") != new_verdict["violated_rules"]):
             patches[r["id"]] = {**new_verdict, "engine_version": ENGINE_VERSION}
+        if run_restart and not r.get("series_restart"):
+            patches.setdefault(r["id"], {})["series_restart"] = run_restart
     if patches:
         try:
             data_manager.update_qc_records(

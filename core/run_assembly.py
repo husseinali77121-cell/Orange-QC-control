@@ -58,7 +58,91 @@ def point_from_record(rec: Dict[str, Any]) -> QCPoint:
         mean=rec["mean_used"],
         sd=rec["sd_used"],
         record_id=rec.get("id"),
+        lot=rec.get("lot_number") or "",
+        restart=bool(rec.get("series_restart")),
     )
+
+
+def restart_text(rec: Dict[str, Any]) -> str:
+    """"Calibration" (with its note), or "" when nothing was written down before this run."""
+    done = rec.get("series_restart") or {}
+    what = done.get("what") or ("Corrective action" if done else "")
+    note = done.get("note") or ""
+    return note if what == "Other" and note else what
+
+
+def chart_points(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Saved records as chart/report rows, straight from the SAVED verdict and the SAVED limits."""
+    from core.westgard_engine import rule_display_name
+    return [{
+        "date": r["date"], "run_number": r["run_number"], "result": r["result"],
+        "z": (r["result"] - r["mean_used"]) / r["sd_used"] if r["sd_used"] else 0.0,
+        "status": r["overall_status"],
+        "rule_names": [rule_display_name(rid) for rid in r.get("violated_rules", [])],
+        "lot": r.get("lot_number") or "", "mean": r["mean_used"], "sd": r["sd_used"],
+        "restart": restart_text(r),
+    } for r in records]
+
+
+def lots_used(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The control lots these results were really judged against, in order of first use.
+
+    A report of a period describes the lots of that period. It used to print the lot in force
+    TODAY, so after a lot change the signed page showed the new lot's mean and SD over results
+    that were judged on the old one.
+    """
+    out: Dict[tuple, Dict[str, Any]] = {}
+    for r in sorted(records, key=lambda r: (r["date"], int(r["run_number"]))):
+        key = (r.get("lot_number") or "", r["mean_used"], r["sd_used"])
+        lot = out.setdefault(key, {"lot_number": key[0], "mean": key[1], "sd": key[2],
+                                   "first": r["date"], "last": r["date"], "n": 0})
+        lot["last"] = r["date"]
+        lot["n"] += 1
+    return list(out.values())
+
+
+def correction_note(changes: List[Dict[str, Any]], level_id: str, lot: Dict[str, Any]) -> str:
+    """For a report: were the limits these results were judged on corrected afterwards?"""
+    for c in reversed(changes or []):
+        old, new = c["old"], c["new"]
+        if (c["level_id"] == level_id and (old["lot_number"] or "") == lot["lot_number"]
+                and old["mean"] == lot["mean"] and old["sd"] == lot["sd"]
+                and (new["mean"], new["sd"], new["lot_number"]) != (old["mean"], old["sd"], old["lot_number"])):
+            return (f"Corrected on {c['at'][:10]} by {c['by']} to lot {new['lot_number']}, {new['mean']:g} ± {new['sd']:g} "
+                    f"({c['reason']}). Results judged before that are printed as they were judged.")
+    return ""
+
+
+def runs_changed_by_new_limits(records: List[Dict[str, Any]], level_id: str, old: Dict[str, Any],
+                               new: Dict[str, Any], until: str = "") -> Dict[str, Any]:
+    """After a saved lot was corrected: how many saved results were judged with the wrong values,
+    and which runs would get another verdict with the right ones. Nothing is changed.
+
+    `records` = every record of one test and branch. `until` = first day of the lot after it.
+    """
+    def mine(r):
+        return (r["level_id"] == level_id and (r.get("lot_number") or "") == old["lot_number"]
+                and r["mean_used"] == old["mean"] and r["sd_used"] == old["sd"]
+                and r["date"] >= old["effective_from"] and (not until or r["date"] < until))
+
+    fixed = [{**r, "lot_number": new["lot_number"], "mean_used": new["mean"], "sd_used": new["sd"]}
+             if mine(r) else r for r in records]
+    runs: Dict[tuple, List[Dict[str, Any]]] = {}
+    for r in fixed:
+        runs.setdefault((r["date"], int(r["run_number"])), []).append(r)
+    touched = {r["id"] for r in records if mine(r)}
+    out = []
+    for key in sorted(runs):
+        if not touched & {r["id"] for r in runs[key]}:
+            continue
+        now = verdicts_of_run(runs[key], [h for k, hs in runs.items() if k < key for h in hs],
+                              any(r.get("extended_rules_enabled") for r in runs[key]))
+        changed = [r for r in runs[key] if now[r["id"]]["overall_status"] != r.get("overall_status")]
+        if changed:
+            out.append({"date": key[0], "run_number": key[1],
+                        "was": sorted({r.get("overall_status", "") for r in changed}),
+                        "now": sorted({now[r["id"]]["overall_status"] for r in changed})})
+    return {"judged": len(touched), "runs": out}
 
 
 def merge_run_points(

@@ -13,6 +13,8 @@ Rules followed (same as the rest of the app):
     record; nothing here re-runs the Westgard engine.
   - Sigma uses only the CURRENT lot's results (records sharing the latest
     record's mean_used/sd_used), because CV and bias are lot-specific.
+  - EWMA/CUSUM start again after a calibration or corrective action that
+    was written down in QC Entry (`series_restart`).
   - EWMA/CUSUM use lot-safe Z-scores, so they can span a lot change,
     but they can be restricted to the current lot (`trend_current_lot_only`).
 
@@ -121,6 +123,11 @@ def build_level_summaries(
 
             if trend_current_lot_only:
                 hist = [r for r in hist if _lot(r) == lot_key]
+            # a shift that was calibrated away is not a shift any more
+            restarts = [(r["date"], r["run_number"]) for r in trend_pool
+                        if r["test_id"] == test_id and r.get("series_restart")]
+            if restarts:
+                hist = [r for r in hist if (r["date"], r["run_number"]) >= max(restarts)]
             zs = [_z(r) for r in hist]
 
             out.append(LevelSummary(
