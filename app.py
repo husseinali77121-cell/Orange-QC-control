@@ -29,6 +29,7 @@ import streamlit as st
 from core.date_utils import lab_today
 from core.run_assembly import expected_levels, missing_levels
 from core import auth, data_manager
+from core.followup import capa_open, group_runs, open_runs, worst_status
 from core.models import TestDefinition
 
 st.set_page_config(page_title="Orange Lab — BK-280 QC", page_icon="🧪", layout="wide")
@@ -63,33 +64,22 @@ records = data_manager.load_qc_records(yyyymm)
 records = [r for r in records if r.get("branch") == auth.current_branch()]
 
 # Group per-level records back into RUNS: (test_id, date, run_number).
-runs = {}
-for r in records:
-    key = (r["test_id"], r["date"], r["run_number"])
-    runs.setdefault(key, []).append(r)
+runs = group_runs(records)
 
-
-def _run_worst_status(recs):
-    if any(x["overall_status"] == "reject" for x in recs):
-        return "reject"
-    if any(x["overall_status"] == "warning" for x in recs):
-        return "warning"
-    return "in_control"
-
-
-def _run_capa_open(recs):
-    """A rejected run needs attention if ANY of its rejected level-records
-    has no CAPA yet, or has a CAPA that isn't closed."""
-    rejected = [x for x in recs if x["overall_status"] == "reject"]
-    return any((x.get("capa") or {}).get("status") != "closed" for x in rejected)
-
+# An investigation stays open until somebody closes it. This page read the current month only, so a
+# run rejected on the 31st disappeared from here on the 1st with its investigation still open.
+PAST_MONTHS = 12
+past = [r for r in data_manager.load_past_records(yyyymm, PAST_MONTHS) if r.get("branch") == auth.current_branch()]
+past_runs = group_runs(past)
+open_past = open_runs(past)
 
 st.subheader(f"📋 This month at a glance — {auth.current_branch()} ({yyyymm})")
 
 n_total_runs = len(runs)
-n_reject_runs = sum(1 for recs in runs.values() if _run_worst_status(recs) == "reject")
-n_warn_runs = sum(1 for recs in runs.values() if _run_worst_status(recs) == "warning")
-n_open_capa_runs = sum(1 for recs in runs.values() if _run_worst_status(recs) == "reject" and _run_capa_open(recs))
+n_reject_runs = sum(1 for recs in runs.values() if worst_status(recs) == "reject")
+n_warn_runs = sum(1 for recs in runs.values() if worst_status(recs) == "warning")
+open_now = open_past + open_runs(records)           # the oldest first
+n_open_capa_runs = len(open_now)
 
 col1, col2, col3, col4 = st.columns(4)
 col1.metric("QC runs entered", n_total_runs)
@@ -99,9 +89,20 @@ col4.metric("⚠️ Rejected runs — CAPA open", n_open_capa_runs)
 
 if n_open_capa_runs:
     st.warning(
-        f"There are **{n_open_capa_runs}** rejected run(s) this month with an open or missing "
-        "investigation. Open **QC History** to document root cause / corrective action (CAPA)."
+        f"There are **{n_open_capa_runs}** rejected run(s) with an open or missing investigation"
+        + (f", **{len(open_past)}** of them from before this month" if open_past else "")
+        + ". Open **QC History** to document root cause / corrective action (CAPA)."
     )
+    if open_past:
+        st.markdown("**Still open from earlier months:**")
+        for (test_id, date, run_number), recs in open_past[:10]:
+            rules = sorted({rid for x in recs for rid in x.get("violated_rules", [])})
+            st.caption(f"🔴 {date} · run {run_number} · {recs[0].get('test_name') or test_id} · rules: {', '.join(rules)} · 🔴 CAPA open")
+        if len(open_past) > 10:
+            st.caption(f"… and {len(open_past) - 10} more, all listed in QC History.")
+    if st.button("📝 Open them in QC History"):
+        st.session_state["history_from"] = open_now[0][0][1]
+        st.switch_page("pages/4_QC_History.py")
 
 # ---------------------------------------------------------------------------
 # QC Health by Test — most recent run per active test, at a glance
@@ -111,9 +112,12 @@ st.divider()
 st.subheader("🩺 QC Health by Test")
 
 badge = {"in_control": "🟢", "warning": "🟡", "reject": "🔴"}
-latest_run_per_test = {}
+latest_run_per_test, last_before = {}, {}
+for (test_id, date, run_number), recs in past_runs.items():
+    if (date, run_number) > last_before.get(test_id, ("", 0))[:2]:
+        last_before[test_id] = (date, run_number, worst_status(recs))
 for (test_id, date, run_number), recs in runs.items():
-    candidate = {"date": date, "run_number": run_number, "status": _run_worst_status(recs),
+    candidate = {"date": date, "run_number": run_number, "status": worst_status(recs),
                  "missing": missing_levels(expected_levels(defs.get(test_id, {}), date), recs)}
     prev = latest_run_per_test.get(test_id)
     if not prev or (date, run_number) > (prev["date"], prev["run_number"]):
@@ -133,17 +137,19 @@ for test_id, t in defs.items():
             f"(run {info['run_number']}): {info['status'].replace('_', ' ').upper()}"
         )
     else:
-        st.markdown(f"⚪ **{t['test_name']}** — no QC entered yet this month")
+        prev = last_before.get(test_id)
+        st.markdown(f"⚪ **{t['test_name']}** — no QC entered yet this month"
+                    + (f" · last run {prev[0]} (run {prev[1]}): {badge[prev[2]]} {prev[2].replace('_', ' ').upper()}" if prev else ""))
 
 rejected_runs = sorted(
-    [(key, recs) for key, recs in runs.items() if _run_worst_status(recs) == "reject"],
+    [(key, recs) for key, recs in runs.items() if worst_status(recs) == "reject"],
     key=lambda kv: (kv[0][1], kv[0][2]), reverse=True
 )[:5]
 if rejected_runs:
     st.markdown("**Most recent rejected runs:**")
     for (test_id, date, run_number), recs in rejected_runs:
         rules = sorted({rid for x in recs for rid in x.get("violated_rules", [])})
-        capa_flag = "🟢 CAPA closed" if not _run_capa_open(recs) else "🔴 CAPA open"
+        capa_flag = "🟢 CAPA closed" if not capa_open(recs) else "🔴 CAPA open"
         test_name = defs.get(test_id, {}).get("test_name", test_id)
         st.caption(f"🔴 {date} · run {run_number} · {test_name} · rules: {', '.join(rules)} · {capa_flag}")
 
