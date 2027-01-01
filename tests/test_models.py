@@ -38,12 +38,12 @@ def test_active_version_picks_the_newest_effective_lot():
 def test_reference_version_falls_back_to_the_lot_the_records_used():
     lv = level(v("2027-01-01", 50.0, lot="FUTURE"), v("2026-09-01", 90.0, lot="USED"))
     recs = [{"mean_used": 90.0, "sd_used": 1.0}]
-    assert lv.reference_version(fallback_records=recs).lot_number == "USED"
+    assert lv.reference_version("2026-12-20", fallback_records=recs).lot_number == "USED"
 
 
 def test_reference_version_falls_back_to_newest_configured_lot():
     lv = level(v("2027-01-01", 50.0, lot="F1"), v("2027-02-01", 51.0, lot="F2"))
-    assert lv.reference_version(fallback_records=[]).lot_number == "F2"
+    assert lv.reference_version("2026-12-20", fallback_records=[]).lot_number == "F2"
 
 
 def test_reference_version_is_none_without_any_lot():
